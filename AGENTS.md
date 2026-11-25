@@ -1,0 +1,1 @@
+No bandage solutions. Always test. Use Playwright to test new features. At the start of a new chat, read repomix-output.xml for repository context. When you finish a new feature, make sure it can be pushed and passes CI/CD.

@@ -1,0 +1,8 @@
+name,address,location,collection_mode,web_adapter
+IT,192.168.12.30,IT,auto,hp_p2055
+Lokale 1A,192.168.12.31,Office,auto,km_4422
+Toppen,192.168.12.33,Toppen,auto,ricoh_im_c4510
+Biblio elev,192.168.12.36,Library,auto,km_4422
+Personale top,192.168.12.37,Staff,auto,km_758
+Personale bygning,192.168.12.38,Staff,auto,ricoh_im_c4510
+Lokale62,192.168.12.39,Room 62,auto,hp_p2055
