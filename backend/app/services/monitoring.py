@@ -54,9 +54,25 @@ async def collect_printer(
     )
     snmp_error: Exception | None = None
     try:
-        return await collect_snmp(printer.address, community)
+        result = await collect_snmp(printer.address, community)
     except Exception as exc:
         snmp_error = exc
+    else:
+        if printer.collection_mode == "snmp_only":
+            return result
+        has_numeric_toner = any(
+            supply.get("kind") in ("toner", "ink")
+            and isinstance(supply.get("percent"), int)
+            for supply in result.supplies
+        )
+        if has_numeric_toner and result.operational_status not in ("warning", "error"):
+            return result
+        try:
+            web_result = await collect_web(printer.address, _adapter(printer))
+        except Exception:
+            result.source = f"{result.source}+web_failed"
+            return result
+        return _merge_collections(result, web_result)
     if printer.collection_mode == "snmp_only":
         raise RuntimeError(f"SNMP collection failed: {snmp_error}") from snmp_error
     try:
@@ -67,6 +83,93 @@ async def collect_printer(
         ) from web_error
     result.source = f"{result.source}+snmp_failed"
     return result
+
+
+def _status_rank(value: str | None) -> int:
+    return {
+        "unknown": 0,
+        "sleeping": 1,
+        "ready": 1,
+        "printing": 2,
+        "warning": 3,
+        "error": 4,
+        "unreachable": 4,
+    }.get(value or "unknown", 0)
+
+
+def _severity_rank(value: str | None) -> int:
+    return {"info": 0, "warning": 1, "error": 2, "critical": 3}.get(value or "info", 0)
+
+
+def _merge_collections(primary: Collected, supplementary: Collected) -> Collected:
+    components = dict(primary.components)
+    for name, state in supplementary.components.items():
+        if _status_rank(state) > _status_rank(components.get(name)):
+            components[name] = state
+
+    supplies = [dict(supply) for supply in primary.supplies]
+    for supply in supplementary.supplies:
+        match_index = next(
+            (
+                index
+                for index, existing in enumerate(supplies)
+                if existing.get("key") == supply.get("key")
+            ),
+            None,
+        )
+        if match_index is None and supply.get("color"):
+            match_index = next(
+                (
+                    index
+                    for index, existing in enumerate(supplies)
+                    if existing.get("kind") == supply.get("kind")
+                    and existing.get("color") == supply.get("color")
+                ),
+                None,
+            )
+        if match_index is None:
+            supplies.append(dict(supply))
+            continue
+        existing = supplies[match_index]
+        merged = {**existing, **supply}
+        if supply.get("percent") is None and isinstance(existing.get("percent"), int):
+            merged["percent"] = existing["percent"]
+        if supply.get("state") in (None, "unknown"):
+            merged["state"] = existing.get("state", "unknown")
+        for field in ("part_number", "serial_number"):
+            if not supply.get(field):
+                merged[field] = existing.get(field)
+        supplies[match_index] = merged
+
+    alerts_by_key = {item["key"]: dict(item) for item in primary.alerts}
+    for alert in supplementary.alerts:
+        current = alerts_by_key.get(alert["key"])
+        if current is None or _severity_rank(alert.get("severity")) > _severity_rank(
+            current.get("severity")
+        ):
+            alerts_by_key[alert["key"]] = dict(alert)
+
+    model = primary.model
+    if supplementary.model and (
+        not model or "jetdirect" in model.casefold() or "ethernet" in model.casefold()
+    ):
+        model = supplementary.model
+    operational_status = max(
+        (primary.operational_status, supplementary.operational_status),
+        key=_status_rank,
+    )
+    return Collected(
+        source=f"{primary.source}+{supplementary.source}",
+        model=model,
+        serial_number=primary.serial_number or supplementary.serial_number,
+        operational_status=operational_status,
+        components=components,
+        supplies=supplies,
+        alerts=list(alerts_by_key.values()),
+        observed_sections=sorted(
+            set(primary.observed_sections) | set(supplementary.observed_sections)
+        ),
+    )
 
 
 def _active_alerts(db: Session, printer: Printer) -> dict[str, AlertEpisode]:

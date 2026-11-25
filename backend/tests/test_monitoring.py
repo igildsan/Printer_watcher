@@ -95,6 +95,114 @@ async def test_automatic_collection_falls_back_from_snmp_to_web(monkeypatch):
     assert result.source == "hp_p2055_web+snmp_failed"
 
 
+@pytest.mark.asyncio
+async def test_automatic_collection_supplements_unknown_snmp_toner(monkeypatch):
+    async def snmp(_address, _community):
+        return monitoring.Collected(
+            "snmp_v2c",
+            model="HP ETHERNET JETDIRECT",
+            operational_status="ready",
+            components={"printer": "ready"},
+            supplies=[
+                {
+                    "key": "1.1",
+                    "name": "Black cartridge",
+                    "kind": "toner",
+                    "color": "black",
+                    "percent": None,
+                    "state": "unknown",
+                }
+            ],
+            observed_sections=["identity", "status", "supplies", "alerts"],
+        )
+
+    async def web(_address, _adapter):
+        return monitoring.Collected(
+            "hp_p2055_web",
+            model="HP LaserJet P2055dn",
+            operational_status="ready",
+            components={"printer": "ready"},
+            supplies=[
+                {
+                    "key": "toner:black",
+                    "name": "Black toner",
+                    "kind": "toner",
+                    "color": "black",
+                    "percent": 23,
+                    "state": "ok",
+                }
+            ],
+            observed_sections=["identity", "status", "supplies", "alerts"],
+        )
+
+    monkeypatch.setattr(monitoring, "collect_snmp", snmp)
+    monkeypatch.setattr(monitoring, "collect_web", web)
+    printer = Printer(
+        name="HP supplement fixture",
+        address="192.168.1.224",
+        collection_mode="auto",
+        web_adapter="hp_p2055",
+    )
+
+    result = await monitoring.collect_printer(printer)
+
+    assert result.source == "snmp_v2c+hp_p2055_web"
+    assert result.model == "HP LaserJet P2055dn"
+    assert len(result.supplies) == 1
+    assert result.supplies[0]["percent"] == 23
+
+
+@pytest.mark.asyncio
+async def test_automatic_collection_keeps_mib_warnings_and_adds_web_errors(monkeypatch):
+    async def snmp(_address, _community):
+        return monitoring.Collected(
+            "snmp_v2c",
+            operational_status="warning",
+            components={"printer": "warning"},
+            alerts=[
+                {
+                    "key": "snmp:paper",
+                    "severity": "warning",
+                    "message": "Paper tray low",
+                }
+            ],
+            observed_sections=["identity", "status", "supplies", "alerts"],
+        )
+
+    async def web(_address, _adapter):
+        return monitoring.Collected(
+            "ricoh_im_c4510_web",
+            operational_status="error",
+            components={"printer": "error"},
+            alerts=[
+                {
+                    "key": "web:paper-out",
+                    "severity": "error",
+                    "message": "Paper tray is empty",
+                }
+            ],
+            observed_sections=["identity", "status", "alerts"],
+        )
+
+    monkeypatch.setattr(monitoring, "collect_snmp", snmp)
+    monkeypatch.setattr(monitoring, "collect_web", web)
+    printer = Printer(
+        name="Ricoh supplement fixture",
+        address="192.168.1.225",
+        collection_mode="auto",
+        web_adapter="ricoh_im_c4510",
+    )
+
+    result = await monitoring.collect_printer(printer)
+
+    assert result.operational_status == "error"
+    assert result.components["printer"] == "error"
+    assert {item["message"] for item in result.alerts} == {
+        "Paper tray low",
+        "Paper tray is empty",
+    }
+
+
 def test_low_toner_alert_has_recovery_hysteresis(db_session):
     printer = Printer(name="Alert fixture", address="192.168.1.222")
     db_session.add(printer)
