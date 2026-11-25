@@ -18,6 +18,7 @@ from app.models import (
     ReplacementCandidate,
     SupplyReading,
 )
+from app.notification_policy import alert_notification_category, category_enabled
 from app.security import decrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -182,18 +183,30 @@ def _active_alerts(db: Session, printer: Printer) -> dict[str, AlertEpisode]:
 
 
 def _queue_alert(
-    db: Session, printer: Printer, alert: AlertEpisode, transition: str
-) -> None:
-    key = f"{alert.id}:{transition}:{alert.severity}"
+    db: Session,
+    printer: Printer,
+    alert: AlertEpisode,
+    transition: str,
+    notification_category: str | None = None,
+) -> bool:
+    if transition == "recovered" or not category_enabled(db, notification_category):
+        return False
+    key = f"{alert.id}:{notification_category}"
+    if db.scalar(
+        select(NotificationDelivery.id).where(NotificationDelivery.event_key == key)
+    ):
+        return False
     message = {
         "printer": printer.name,
         "address": printer.address,
         "severity": alert.severity,
         "message": alert.message,
         "transition": transition,
+        "notification_category": notification_category,
         "timestamp": utcnow().isoformat(),
     }
     db.add(NotificationDelivery(event_key=key, payload=message))
+    return True
 
 
 def _normalize_alerts(
@@ -204,32 +217,38 @@ def _normalize_alerts(
         for item in result.alerts
         if item.get("key") and item.get("message")
     }
+    for item in alerts.values():
+        item["notification_category"] = alert_notification_category(
+            item, result.operational_status
+        )
     active_keys = {
         item.get("key")
         for item in (printer.current_observation or {}).get("active_alerts", [])
         if isinstance(item, dict)
     }
-    if result.operational_status in ("error", "warning"):
-        key = "device:operational"
-        alerts[key] = {
-            "key": key,
-            "severity": "error" if result.operational_status == "error" else "warning",
-            "message": f"Printer status: {result.operational_status}",
-        }
     if "supplies" in result.observed_sections:
         for supply in result.supplies:
             percent = supply.get("percent")
             if supply.get("kind") not in ("toner", "ink"):
                 continue
-            key = f"supply:{supply['key']}:toner"
-            if supply.get("state") in ("empty", "out", "lifeend"):
+            is_empty = supply.get("state") in ("empty", "out", "lifeend") or (
+                isinstance(percent, int) and percent <= 0
+            )
+            key = (
+                f"supply:{supply['key']}:out"
+                if is_empty
+                else f"supply:{supply['key']}:toner"
+            )
+            if is_empty:
                 alerts[key] = {
                     "key": key,
                     "severity": "critical",
                     "message": f"{supply['name']} is empty",
+                    "notification_category": "supply_empty",
                 }
             elif isinstance(percent, int) and (
                 percent <= threshold
+                or percent <= 5
                 or (key in active_keys and percent <= threshold + 3)
             ):
                 severity = "critical" if percent <= 5 else "warning"
@@ -246,13 +265,56 @@ def _normalize_alerts(
                     "key": key,
                     "severity": severity,
                     "message": f"{supply['name']} is at {percent}%",
+                    "notification_category": "supply_low" if percent <= 5 else None,
                 }
+
+    specific_failure_categories = {
+        item.get("notification_category")
+        for key, item in alerts.items()
+        if key not in {"device:operational", "device:communication"}
+    }
+    has_ignored_paper_alert = any(
+        item.get("notification_category") is None
+        and any(
+            word in str(item.get("message", "")).casefold()
+            for word in ("paper", "tray", "papir")
+        )
+        for key, item in alerts.items()
+        if key not in {"device:operational", "device:communication"}
+    )
+    if "supply_empty" in specific_failure_categories:
+        for key in [
+            key
+            for key, item in alerts.items()
+            if key.startswith("web:")
+            and item.get("notification_category") == "supply_empty"
+        ]:
+            alerts.pop(key)
+
+    if result.operational_status in ("error", "warning"):
+        key = "device:operational"
+        alerts[key] = {
+            "key": key,
+            "severity": "error" if result.operational_status == "error" else "warning",
+            "message": f"Printer status: {result.operational_status}",
+            "notification_category": (
+                "system_failure"
+                if result.operational_status == "error"
+                and not has_ignored_paper_alert
+                and not (
+                    specific_failure_categories
+                    & {"system_failure", "paper_stop", "supply_empty"}
+                )
+                else None
+            ),
+        }
     if result.operational_status == "unreachable":
         key = "device:communication"
         alerts[key] = {
             "key": key,
             "severity": "error",
             "message": "Printer is unreachable",
+            "notification_category": "system_failure",
         }
     return alerts
 
@@ -270,6 +332,7 @@ def _reconcile_alerts(
     reported = _normalize_alerts(printer, result, threshold)
     may_resolve_devices = "alerts" in result.observed_sections
     may_resolve_supplies = "supplies" in result.observed_sections
+    queued_categories: set[str] = set()
     for key, raw in reported.items():
         current = active.get(key)
         if current is None:
@@ -281,7 +344,19 @@ def _reconcile_alerts(
             )
             db.add(current)
             db.flush()
-            _queue_alert(db, printer, current, "opened")
+            category = raw.get("notification_category")
+            deduplicate_category = category in {"system_failure", "paper_stop"}
+            queued = _queue_alert(
+                db,
+                printer,
+                current,
+                "opened",
+                category
+                if not deduplicate_category or category not in queued_categories
+                else None,
+            )
+            if queued and deduplicate_category:
+                queued_categories.add(category)
         elif current.severity != raw["severity"]:
             previous_severity = current.severity
             current.severity = raw["severity"]
@@ -293,7 +368,19 @@ def _reconcile_alerts(
                 if ranking.get(raw["severity"], 0) > ranking.get(previous_severity, 0)
                 else "severity changed"
             )
-            _queue_alert(db, printer, current, transition)
+            category = raw.get("notification_category")
+            deduplicate_category = category in {"system_failure", "paper_stop"}
+            queued = _queue_alert(
+                db,
+                printer,
+                current,
+                transition,
+                category
+                if not deduplicate_category or category not in queued_categories
+                else None,
+            )
+            if queued and deduplicate_category:
+                queued_categories.add(category)
         else:
             current.last_seen_at = utcnow()
             current.message = raw["message"]
@@ -460,7 +547,7 @@ def save_failure(
             )
             db.add(alert)
             db.flush()
-            _queue_alert(db, printer, alert, "opened")
+            _queue_alert(db, printer, alert, "opened", "system_failure")
     db.commit()
 
 
@@ -582,6 +669,54 @@ async def notification_loop(stop: asyncio.Event) -> None:
             pass
 
 
+def _format_discord_message(payload: dict) -> str:
+    default_transition = (
+        "test" if payload.get("notification_category") == "test" else "opened"
+    )
+    transition = str(payload.get("transition") or default_transition).casefold()
+    printer = str(payload.get("printer") or "Printer")
+    message = str(payload.get("message") or "No details provided.")
+
+    if transition == "test":
+        lines = ["🧪 **Printer Watcher test**", message]
+    elif transition == "recovered":
+        lines = [f"✅ **RECOVERED — {printer}**", f"Issue cleared: {message}"]
+    else:
+        severity = str(payload.get("severity") or "info").casefold()
+        icon = {
+            "critical": "🚨",
+            "error": "🔴",
+            "warning": "🟠",
+            "info": "ℹ️",
+        }.get(severity, "🔵")
+        transition_label = {
+            "opened": "New issue",
+            "escalated": "Severity increased",
+            "severity changed": "Status changed",
+        }.get(transition, "Update")
+        lines = [
+            f"{icon} **{severity.upper()} — {printer}**",
+            f"{transition_label}: {message}",
+        ]
+
+    details = []
+    address = payload.get("address")
+    if address:
+        details.append(f"**Printer IP:** `{address}`")
+    timestamp = payload.get("timestamp")
+    if timestamp:
+        try:
+            parsed = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            details.append(f"<t:{int(parsed.timestamp())}:f>")
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if details:
+        lines.append(" · ".join(details))
+    return "\n".join(lines)
+
+
 async def deliver_pending() -> None:
     from app.database import SessionLocal
     from app.models import AppSetting
@@ -601,18 +736,24 @@ async def deliver_pending() -> None:
         )
         if pending is None:
             return
+        payload = dict(pending.payload)
+        category = payload.get("notification_category")
+        if category != "test" and not category_enabled(db, category):
+            pending.status = "disabled"
+            db.commit()
+            return
         webhook = decrypt_secret(row.value["encrypted"]) if row else None
         if not webhook:
             pending.status = "disabled"
             db.commit()
             return
-        delivery_id, payload = pending.id, dict(pending.payload)
+        delivery_id = pending.id
         attempt = pending.attempts + 1
     finally:
         db.close()
 
     body = {
-        "content": f"**{payload.get('severity', 'info').upper()} · {payload.get('printer', 'Printer')}** ({payload.get('address', '')})\n{payload.get('transition', '').capitalize()}: {payload.get('message', '')}\n{payload.get('timestamp', '')}",
+        "content": _format_discord_message(payload),
         "allowed_mentions": {"parse": []},
     }
     status_code = 0

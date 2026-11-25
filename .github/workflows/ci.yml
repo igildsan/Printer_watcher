@@ -77,18 +77,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
       - run: docker compose config --quiet
+      - run: docker compose up -d --wait --wait-timeout 120
+      - run: npm run test:container
+        working-directory: frontend
+      - run: docker compose up -d --force-recreate --wait --wait-timeout 120
+      - run: npm run test:container
+        working-directory: frontend
         env:
-          APP_ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
-      - run: docker compose up -d --build
-        env:
-          APP_ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
-      - run: |
-          for i in $(seq 1 30); do
-            if curl --fail http://127.0.0.1:8080/api/health/ready; then exit 0; fi
-            sleep 2
-          done
-          docker compose logs
-          exit 1
+          EXPECT_PERSISTED: 'true'
+      - name: Verify saved secrets survive container recreation
+        run: >-
+          docker compose exec -T printer-watcher python -c
+          "from sqlalchemy import select; from app.database import SessionLocal; from app.models import Printer; from app.security import decrypt_secret; s = SessionLocal(); p = s.scalar(select(Printer).where(Printer.name == 'Compose startup printer')); assert decrypt_secret(p.community_encrypted) == 'compose-test-secret'; s.close()"
+      - if: failure()
+        run: docker compose logs
       - if: always()
         run: docker compose down -v

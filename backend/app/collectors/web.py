@@ -366,7 +366,10 @@ def _alerts_from_text(text: str) -> list[dict]:
     for pattern, message in (
         (r"Paper (?:out|exhausted)|Papir opbrugt", "Paper tray is empty"),
         (r"(?:Toner|Cartridge).{0,30}(?:empty|exhausted|tom)", "Toner is empty"),
-        (r"(?:Paper|Tray).{0,30}(?:jam|error|fejl)", "Paper or tray error"),
+        (
+            r"(?:Paper|Papir|Tray|Kassette).{0,30}(?:jam(?:med)?|stop|error|fejl)",
+            "Paper or tray error",
+        ),
     ):
         if re.search(pattern, normalized, re.I):
             alerts.append(

@@ -1,12 +1,25 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Check, ChevronDown, CircleHelp, Clock3, Download, ExternalLink, Filter, LoaderCircle, Plus, Printer as PrinterIcon, RefreshCw, Search, Settings2, ShieldAlert, Wifi, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, Clock3, Download, ExternalLink, Filter, LoaderCircle, Plus, Printer as PrinterIcon, RefreshCw, Search, Settings2, X } from 'lucide-react';
 import { api, type Candidate, type Printer, type Supply } from './api';
 
-type Tab = 'status' | 'supplies' | 'replacements';
+type Tab = 'status' | 'supplies' | 'replacements' | 'history';
 type Dialog = 'add' | 'import' | 'settings' | 'edit' | null;
 
 const emptyForm = { name: '', address: '', location: '', model: '', collection_mode: 'auto', web_adapter: '', community: '' };
+const SUPPLY_COLOR_RULES = [
+  { pattern: /\b(?:black|sort)\b/i, color: 'black' },
+  { pattern: /\bcyan\b/i, color: 'cyan' },
+  { pattern: /\bmagenta\b/i, color: 'magenta' },
+  { pattern: /\b(?:yellow|gul)\b/i, color: 'yellow' },
+] as const;
+type SupplyColor = typeof SUPPLY_COLOR_RULES[number]['color'] | 'other';
+
+function supplyColor(supply: Supply): SupplyColor {
+  const colorFromName = SUPPLY_COLOR_RULES.find(rule => rule.pattern.test(supply.name))?.color;
+  if (colorFromName) return colorFromName;
+  return SUPPLY_COLOR_RULES.some(rule => rule.color === supply.color) ? supply.color as SupplyColor : 'other';
+}
 
 function formatTime(value?: string | null) {
   if (!value) return 'Never';
@@ -20,6 +33,28 @@ function statusLabel(printer: Printer) {
   return ({ ready: 'Ready', sleeping: 'Sleeping', printing: 'Printing', warning: 'Warning', error: 'Error', unknown: 'Waiting for data' } as Record<string, string>)[state] ?? state;
 }
 
+function systemStatus(printer: Printer) {
+  const observation = printer.current_observation;
+  if (observation.communication_status === 'unreachable') return 'unreachable';
+  return observation.components?.system ?? observation.components?.printer ?? observation.operational_status ?? 'unknown';
+}
+
+function systemStatusLabel(state: string) {
+  return ({ ready: 'Ready', sleeping: 'Sleeping', printing: 'Printing', warning: 'Warning', error: 'Error', critical: 'Critical', unknown: 'Waiting for data', unreachable: 'Offline' } as Record<string, string>)[state] ?? state;
+}
+
+function systemStatusTone(state: string, stale: boolean) {
+  if (state === 'unreachable' || state === 'error' || state === 'critical') return 'danger';
+  if (stale || state === 'warning') return 'warning';
+  if (state === 'ready' || state === 'sleeping' || state === 'printing') return 'success';
+  return 'neutral';
+}
+
+function alertTone(severity: string) {
+  const tone = severity.toLowerCase();
+  return ['critical', 'error', 'warning'].includes(tone) ? tone : 'info';
+}
+
 function toneFor(printer: Printer) {
   if (printer.status === 'unreachable' || printer.status === 'error') return 'danger';
   if (printer.active_alert_count || printer.low_toner || printer.status === 'warning' || printer.status === 'degraded' || printer.stale) return 'warning';
@@ -31,8 +66,9 @@ function Meter({ supply, threshold }: { supply: Supply; threshold: number }) {
   const pct = supply.percent;
   const known = typeof pct === 'number';
   const tone = !known ? 'unknown' : pct <= 5 ? 'danger' : pct <= threshold ? 'warning' : 'good';
+  const color = supplyColor(supply);
   return <div className="meter-row">
-    <div className="meter-label"><span className={`color-swatch ${supply.color ?? 'other'}`} aria-hidden="true" /><span>{supply.name}</span></div>
+    <div className="meter-label"><span className={`color-swatch ${color}`} aria-hidden="true" /><span>{supply.name}</span></div>
     <div className="meter-track" role="meter" aria-label={`${supply.name} level`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={known ? pct : undefined} aria-valuetext={known ? `${pct}% remaining` : 'Unknown'}>
       {known && <span className={`meter-fill ${tone}`} style={{ width: `${pct}%` }} />}
       {!known && <span className="meter-unknown" />}
@@ -59,7 +95,7 @@ function App() {
   const queryString = useMemo(() => new URLSearchParams({ search, attention_needed: String(attention), sort_by: sortBy }).toString(), [search, attention, sortBy]);
   const printersQuery = useQuery({ queryKey: ['printers', queryString], queryFn: () => api.listPrinters(new URLSearchParams(queryString)), refetchInterval: 5000 });
   const printers = printersQuery.data?.items ?? [];
-  const selected = printers.find(item => item.id === selectedId) ?? printers[0];
+  const selected = printers.find(item => item.id === selectedId);
   const detailQuery = useQuery({ queryKey: ['printer', selected?.id], queryFn: () => api.getPrinter(selected!.id), enabled: Boolean(selected?.id), refetchInterval: 5000 });
   const replacementsQuery = useQuery({ queryKey: ['replacements', selected?.id], queryFn: () => api.replacements(selected!.id), enabled: Boolean(selected?.id) && detailTab === 'replacements' });
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
@@ -76,9 +112,11 @@ function App() {
   const importMutation = useMutation({ mutationFn: api.commitImport, onSuccess: result => { setDialog(null); setPreview(null); setUpload(null); queryClient.invalidateQueries({ queryKey: ['printers'] }); setMessage(`Imported ${result.created.length} printers`); }, onError: reason => setError(reason.message) });
 
   function selectPrinter(printer: Printer) {
-    setSelectedId(printer.id);
+    const nextSelectedId = selectedId === printer.id ? '' : printer.id;
+    setSelectedId(nextSelectedId);
     const next = new URLSearchParams(window.location.search);
-    next.set('printer', printer.id);
+    if (nextSelectedId) next.set('printer', nextSelectedId);
+    else next.delete('printer');
     window.history.replaceState({}, '', `${window.location.pathname}?${next}`);
   }
 
@@ -90,14 +128,13 @@ function App() {
     setDialog('edit');
   }
 
-  const activeAlertCount = printers.reduce((sum, printer) => sum + (printer.active_alert_count ?? 0), 0);
-  const offlineCount = printers.filter(printer => printer.status === 'unreachable').length;
-  const lowTonerCount = printers.filter(printer => printer.low_toner).length;
   const lowTonerThreshold = settingsQuery.data?.low_toner_threshold ?? 20;
   const supplies = selected?.current_observation.supplies ?? [];
   const tonerSupplies = supplies.filter(supply => supply.kind === 'toner' || supply.kind === 'ink');
-  const otherSupplies = supplies.filter(supply => supply.kind !== 'toner' && supply.kind !== 'ink');
+  const wasteContainerSupplies = supplies.filter(supply => supply.kind === 'waste_container');
+  const otherSupplies = supplies.filter(supply => supply.kind !== 'toner' && supply.kind !== 'ink' && supply.kind !== 'waste_container');
   const detail = detailQuery.data;
+  const activeAlerts = detail?.alerts.filter(alert => !alert.resolved_at) ?? [];
   const candidates = detail?.replacement_candidates ?? [];
 
   function updateForm(key: keyof typeof emptyForm, value: string) { setForm(previous => ({ ...previous, [key]: value })); }
@@ -112,6 +149,12 @@ function App() {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const input: Record<string, unknown> = { poll_interval_seconds: Number(data.get('poll_interval_seconds')), low_toner_threshold: Number(data.get('low_toner_threshold')) };
+    input.discord_notifications = {
+      supply_low: data.get('discord_supply_low') === 'on',
+      supply_empty: data.get('discord_supply_empty') === 'on',
+      system_failure: data.get('discord_system_failure') === 'on',
+      paper_stop: data.get('discord_paper_stop') === 'on',
+    };
     const webhook = String(data.get('discord_webhook') ?? '').trim();
     if (webhook) input.discord_webhook = webhook;
     if (data.get('clear_discord_webhook') === 'on') input.clear_discord_webhook = true;
@@ -132,50 +175,73 @@ function App() {
     }).catch(reason => setError(reason.message));
   }
 
+  function renderSelectedDetails() {
+    if (!selected) return null;
+    return <section id={`printer-details-${selected.id}`} className="detail-panel" aria-label={`${selected.name} details`}>
+      <div className="detail-heading"><div><span className="eyebrow">SELECTED PRINTER</span><h2>{selected.name}<span className="detail-address">{selected.address}</span></h2></div><div className="detail-actions"><a className="button quiet" href={`http://${selected.address}`} target="_blank" rel="noreferrer"><ExternalLink size={14} /> Open device</a><button className="button quiet" onClick={openEdit}>Edit</button><button className="button quiet danger-text" onClick={() => { if (window.confirm(`Archive ${selected.name}? Its history will be kept.`)) archiveMutation.mutate(selected.id); }}>Archive</button></div></div>
+      <div className="detail-meta"><span>{selected.model || 'Model not detected'}</span><span className="meta-dot" /><span>Source: {selected.current_observation.source?.replaceAll('_', ' ') ?? 'Waiting for first collection'}</span><span className="meta-dot" /><span>Last successful poll: {formatTime(selected.current_observation.last_success_at)}</span></div>
+      <div className="detail-tabs" role="tablist" aria-label="Printer details">{(['status', 'supplies', 'replacements', 'history'] as Tab[]).map(tab => <button key={tab} role="tab" aria-selected={detailTab === tab} className={detailTab === tab ? 'active' : ''} onClick={() => setDetailTab(tab)}>{tab === 'status' ? 'Status' : tab === 'supplies' ? 'Toner & supplies' : tab === 'replacements' ? 'Replacement history' : 'Alert history'}{tab === 'replacements' && candidates.length > 0 && <span className="tab-count">{candidates.length}</span>}{tab === 'history' && (detail?.alerts.length ?? 0) > 0 && <span className="tab-count">{detail?.alerts.length}</span>}</button>)}</div>
+      <div className="detail-content" role="tabpanel">
+        {detailQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={17} />Loading printer details…</div> : detailTab === 'status' ? (
+          <div className="status-layout">
+            <div className="status-list">
+              <div className="status-row"><span className={`status-icon ${toneFor(selected)}`}><i /></span><span className="status-label">Overall</span><strong>{statusLabel(selected)}</strong></div>
+              {Object.entries(selected.current_observation.components ?? { printer: selected.current_observation.operational_status ?? 'unknown' }).map(([component, value]) => <div className="status-row" key={component}><span className={`status-icon ${value === 'error' || value === 'critical' ? 'danger' : value === 'warning' ? 'warning' : 'success'}`}><i /></span><span className="status-label">{component}</span><strong className="status-description">{value}</strong></div>)}
+            </div>
+            <aside className="issues-panel" aria-labelledby="active-issues-heading">
+              <div className="issues-heading"><h3 id="active-issues-heading">Active issues</h3><span className="issue-count">{activeAlerts.length}</span></div>
+              {activeAlerts.length > 0 ? <div className="active-alerts">{activeAlerts.map(alert => <div className={`active-alert ${['critical', 'error', 'warning'].includes(alert.severity.toLowerCase()) ? alert.severity.toLowerCase() : 'info'}`} key={alert.id}><AlertTriangle size={16} aria-hidden="true" /><span className="active-alert-copy"><strong>{alert.severity}</strong><span>{alert.message}</span></span></div>)}</div> : <p className="empty-copy">No active errors, warnings, or critical alerts.</p>}
+            </aside>
+          </div>
+        ) : detailTab === 'supplies' ? <div className="supplies-layout"><div><div className="subsection-heading"><h3>Toner & ink</h3><span>{tonerSupplies.length} supplies</span></div>{tonerSupplies.length ? tonerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />) : <p className="empty-copy">No toner readings yet. Numeric levels remain unknown until a printer reports them.</p>}</div><div className="other-supplies">{wasteContainerSupplies.length > 0 && <div className="waste-capacity"><div className="subsection-heading"><h3>Waste container capacity</h3><span>{wasteContainerSupplies.length} supplies</span></div><p className="empty-copy">Percentage shows remaining space; 0% means full.</p>{wasteContainerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />)}</div>}<div className="subsection-heading"><h3>Other components</h3><span>{otherSupplies.length}</span></div>{otherSupplies.length ? otherSupplies.map(item => <div className="component-supply" key={item.key}><span>{item.name}</span><span className="component-state">{typeof item.percent === 'number' ? `${item.percent}%` : item.state ?? 'Status reported'}</span></div>) : <p className="empty-copy">No other monitored components.</p>}</div></div> : detailTab === 'replacements' ? <div className="replacement-layout"><div className="subsection-heading"><div><h3>Replacement history</h3><p>Confirm suggestions before they become part of the record.</p></div><button className="button secondary small" onClick={() => setMessage('Select a toner supply to record a replacement below.')}><Plus size={14} /> Record replacement</button></div>{candidates.length > 0 && <div className="candidate-list"><h4>Suggested replacements</h4>{candidates.map(candidate => <CandidateRow key={candidate.id} candidate={candidate} onConfirm={() => candidateMutation.mutate({ candidate, confirm: true })} onDismiss={() => candidateMutation.mutate({ candidate, confirm: false })} />)}</div>}<ReplacementForm supplies={tonerSupplies} onSubmit={saveManualReplacement} />{replacementsQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={16} />Loading history…</div> : replacementsQuery.data?.items.length ? <div className="history-list">{replacementsQuery.data.items.map(item => <div className="history-row" key={item.id}><span className="history-check"><Check size={14} /></span><span><strong>{item.supply_name}</strong><small>{item.note || 'Replacement confirmed'}</small></span><time>{formatTime(item.replaced_at)}</time></div>)}</div> : <div className="history-empty">No confirmed replacements recorded yet.</div>}</div> : <div className="alert-history-list" aria-label="Alert history">{detail?.alerts.length ? detail.alerts.map(alert => { const resolved = Boolean(alert.resolved_at); const tone = alertTone(alert.severity); return <article className={`alert-history-entry ${tone}`} key={alert.id}><span className="alert-history-icon"><AlertTriangle size={15} aria-hidden="true" /></span><div className="alert-history-content"><div className="alert-history-title"><span className={`alert-history-severity ${tone}`}>{alert.severity}</span><strong>{alert.message}</strong></div><div className="alert-history-meta"><span className={`alert-history-state ${resolved ? 'resolved' : 'active'}`}>{resolved ? 'Resolved' : 'Active'}</span><time dateTime={alert.opened_at}>Opened {formatTime(alert.opened_at)}</time><time dateTime={alert.last_seen_at}>Last seen {formatTime(alert.last_seen_at)}</time>{alert.resolved_at && <time dateTime={alert.resolved_at}>Resolved {formatTime(alert.resolved_at)}</time>}</div></div></article>; }) : <p className="alert-history-empty">No alert history has been recorded for this printer yet.</p>}</div>}
+      </div>
+    </section>;
+  }
+
   return <main className="app-shell">
     <header className="topbar">
-      <a className="brand" href="/" aria-label="Printer Watcher home"><span className="brand-mark"><PrinterIcon size={19} /></span><span>Printer<span className="brand-light">Watcher</span></span></a>
-      <div className="topbar-meta"><span className="live-indicator"><i /> Local monitor</span><span className="top-separator" /><span className="updated-label"><Clock3 size={14} /> Updated {formatTime(printers.reduce<string | null>((latest, item) => !latest || (item.last_poll_at && item.last_poll_at > latest) ? item.last_poll_at ?? latest : latest, null))}</span><button className="icon-button" aria-label="Settings" onClick={() => { setError(''); setDialog('settings'); }}><Settings2 size={18} /></button></div>
+      <a className="brand" href="/" aria-label="Printer Watcher home"><span className="brand-mark"><PrinterIcon size={19} /></span><h1 className="brand-title">Printer <span className="brand-light">Watcher</span></h1></a>
+      <div className="topbar-meta"><span className="live-indicator"><i /> Local monitor</span><span className="top-separator" /><span className="updated-label"><Clock3 size={14} /> Updated {formatTime(printers.reduce<string | null>((latest, item) => !latest || (item.last_poll_at && item.last_poll_at > latest) ? item.last_poll_at ?? latest : latest, null))}</span><div className="header-actions"><button className="button secondary" aria-label="Refresh printers" onClick={refresh}><RefreshCw size={15} /><span className="header-action-label">Refresh</span></button><button className="button primary" aria-label="Add printer" onClick={openAdd}><Plus size={16} /><span className="header-action-label">Add printer</span></button></div><button className="icon-button" aria-label="Settings" onClick={() => { setError(''); setDialog('settings'); }}><Settings2 size={18} /></button></div>
     </header>
-
-    <section className="page-heading"><div><div className="eyebrow">DEVICE OVERVIEW</div><h1>Printer status</h1><p>Monitor health, supplies, and service needs across your fleet.</p></div><div className="heading-actions"><button className="button secondary" onClick={refresh}><RefreshCw size={16} /> Refresh</button><button className="button primary" onClick={openAdd}><Plus size={17} /> Add printer</button></div></section>
-
-    <section className="summary-grid" aria-label="Fleet summary">
-      <div className="summary-card"><span className="summary-icon blue"><PrinterIcon size={17} /></span><div><span className="summary-label">Printers monitored</span><strong>{printersQuery.data?.total ?? 0}</strong></div><span className="summary-sub">of 50 max</span></div>
-      <div className="summary-card"><span className="summary-icon orange"><ShieldAlert size={17} /></span><div><span className="summary-label">Active issues</span><strong>{activeAlertCount}</strong></div><span className="summary-sub">needs attention</span></div>
-      <div className="summary-card"><span className="summary-icon red"><Wifi size={17} /></span><div><span className="summary-label">Offline</span><strong>{offlineCount}</strong></div><span className="summary-sub">not responding</span></div>
-      <div className="summary-card"><span className="summary-icon yellow"><CircleHelp size={17} /></span><div><span className="summary-label">Low supplies</span><strong>{lowTonerCount}</strong></div><span className="summary-sub">at or below threshold</span></div>
-    </section>
 
     {(message || error || printersQuery.isError) && <div className={`notice ${error || printersQuery.isError ? 'notice-error' : 'notice-success'}`} role="status"><span>{error || (printersQuery.isError ? 'Could not load printers. Check the local server.' : message)}</span><button aria-label="Dismiss message" onClick={() => { setMessage(''); setError(''); }}><X size={15} /></button></div>}
 
     <section className="fleet-panel">
       <div className="panel-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search printers" placeholder="Search by name, model, or address" value={search} onChange={event => setSearch(event.target.value)} /></div><button className={`filter-button ${attention ? 'active' : ''}`} onClick={() => setAttention(value => !value)} aria-pressed={attention}><Filter size={15} /> Needs attention{attention && <Check size={14} />}</button><div className="toolbar-spacer" /><label className="sort-control"><span>Sort</span><select aria-label="Sort printers" value={sortBy} onChange={event => setSortBy(event.target.value)}><option value="name">Name</option><option value="status">Status</option><option value="address">Address</option><option value="min_toner">Toner level</option></select><ChevronDown size={13} /></label><label className="import-button"><Download size={15} /> Import CSV<input type="file" accept=".csv,text/csv" aria-label="Import printer CSV" onChange={event => { setUpload(event.target.files?.[0] ?? null); setPreview(null); setDialog('import'); }} /></label></div>
 
-      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address or import your fleet from a CSV file.'}</p>{!search && !attention && <button className="button primary" onClick={openAdd}><Plus size={16} /> Add your first printer</button>}</div> : <div className="table-scroll"><table className="printer-table"><thead><tr><th>Printer</th><th>Address</th><th>Model</th><th>Status</th><th>Current issue</th><th>Supplies</th><th>Last seen</th></tr></thead><tbody>{printers.map(printer => {
+      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address or import your fleet from a CSV file.'}</p>{!search && !attention && <button className="button primary" onClick={openAdd}><Plus size={16} /> Add your first printer</button>}</div> : <div className="table-scroll"><table className="printer-table"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><thead><tr><th>Printer</th><th>Address</th><th>Model</th><th>System status</th><th>Current issue</th><th>Supplies</th><th>Last seen</th></tr></thead><tbody>{printers.map(printer => {
         const printerSupplies = (printer.current_observation.supplies ?? []).filter(item => item.kind === 'toner' || item.kind === 'ink');
         const stateTone = toneFor(printer);
+        const systemState = systemStatus(printer);
+        const systemTone = systemStatusTone(systemState, printer.stale ?? false);
         const issue = printer.current_observation.last_error ?? ((printer.active_alert_count ?? 0) > 0 ? `${printer.active_alert_count} active issue${printer.active_alert_count === 1 ? '' : 's'}` : printer.low_toner ? 'Low toner' : '—');
-        return <tr key={printer.id} className={selected?.id === printer.id ? 'selected' : ''} onClick={() => selectPrinter(printer)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') selectPrinter(printer); }} tabIndex={0} aria-selected={selected?.id === printer.id}>
+        const isSelected = selected?.id === printer.id;
+        const detailsId = `printer-details-${printer.id}`;
+        return <Fragment key={printer.id}>
+        <tr className={isSelected ? 'selected' : ''} onClick={() => selectPrinter(printer)} onKeyDown={event => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectPrinter(printer); } }} tabIndex={0} aria-selected={isSelected} aria-expanded={isSelected} aria-controls={isSelected ? detailsId : undefined}>
           <td><div className="printer-name-cell"><span className={`printer-glyph ${stateTone}`}><PrinterIcon size={16} /></span><span><strong>{printer.name}</strong>{printer.location && <small>{printer.location}</small>}</span></div></td>
           <td><a className="address-link" href={`http://${printer.address}`} target="_blank" rel="noreferrer" onClick={event => event.stopPropagation()}>{printer.address}<ExternalLink size={12} /></a></td>
-          <td className="model-cell">{printer.model || 'Model not detected'}</td>
-          <td><span className={`state-pill ${stateTone}`}><i />{printer.stale ? 'Stale' : statusLabel(printer)}</span></td>
+          <td className="model-cell" title={printer.model || 'Model not detected'}>{printer.model || 'Model not detected'}</td>
+          <td><span className={`state-pill ${systemTone}`}><i />{printer.stale ? 'Stale' : systemStatusLabel(systemState)}</span></td>
           <td className={issue === '—' ? 'muted-cell' : stateTone === 'danger' ? 'issue-danger' : stateTone === 'warning' ? 'issue-warning' : 'muted-cell'}>{issue}</td>
-          <td><div className="mini-supplies">{printerSupplies.length ? printerSupplies.map(supply => <span className="mini-supply" key={supply.key} title={`${supply.name}: ${typeof supply.percent === 'number' ? `${supply.percent}%` : 'unknown'}`}><span className={`mini-dot ${supply.color ?? 'other'} ${typeof supply.percent === 'number' && supply.percent <= lowTonerThreshold ? 'low' : ''}`} />{typeof supply.percent === 'number' ? `${supply.percent}%` : '—'}</span>) : <span className="muted-cell">Unknown</span>}</div></td>
+          <td className="supplies-cell"><div className="mini-supplies" role="group" aria-label="Supply levels">{printerSupplies.length ? printerSupplies.map(supply => {
+            const percent = typeof supply.percent === 'number' ? Math.min(100, Math.max(0, supply.percent)) : null;
+            const color = supplyColor(supply);
+            const low = percent !== null && percent <= lowTonerThreshold;
+            const value = percent === null ? 'Unknown' : `${percent}% remaining`;
+            return <span className="mini-supply" key={supply.key} title={`${supply.name}: ${value}`}>
+              <span className={`mini-progress ${color} ${low ? 'low' : ''}`} role="meter" aria-label={`${supply.name} in printer list`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} aria-valuetext={value}>
+                {percent === null ? <span className="mini-progress-unknown" /> : <span className="mini-progress-fill" style={{ width: `${percent}%` }} />}
+                <span className="mini-supply-value" aria-hidden="true">{percent === null ? '—' : `${percent}%`}</span>
+              </span>
+            </span>;
+          }) : <span className="muted-cell">Unknown</span>}</div></td>
           <td className="last-seen">{formatTime(printer.current_observation.last_success_at)}</td>
-        </tr>;
+        </tr>
+        {isSelected && <tr className="expanded-detail-row"><td colSpan={7}>{renderSelectedDetails()}</td></tr>}
+        </Fragment>;
       })}</tbody></table></div>}
     </section>
-
-    {selected && <section className="detail-panel" aria-label={`${selected.name} details`}>
-      <div className="detail-heading"><div><span className="eyebrow">SELECTED PRINTER</span><h2>{selected.name}<span className="detail-address">{selected.address}</span></h2></div><div className="detail-actions"><a className="button quiet" href={`http://${selected.address}`} target="_blank" rel="noreferrer"><ExternalLink size={14} /> Open device</a><button className="button quiet" onClick={openEdit}>Edit</button><button className="button quiet danger-text" onClick={() => { if (window.confirm(`Archive ${selected.name}? Its history will be kept.`)) archiveMutation.mutate(selected.id); }}>Archive</button></div></div>
-      <div className="detail-meta"><span>{selected.model || 'Model not detected'}</span><span className="meta-dot" /><span>Source: {selected.current_observation.source?.replaceAll('_', ' ') ?? 'Waiting for first collection'}</span><span className="meta-dot" /><span>Last successful poll: {formatTime(selected.current_observation.last_success_at)}</span></div>
-      <div className="detail-tabs" role="tablist" aria-label="Printer details">{(['status', 'supplies', 'replacements'] as Tab[]).map(tab => <button key={tab} role="tab" aria-selected={detailTab === tab} className={detailTab === tab ? 'active' : ''} onClick={() => setDetailTab(tab)}>{tab === 'status' ? 'Status' : tab === 'supplies' ? 'Toner & supplies' : 'Replacement history'}{tab === 'replacements' && candidates.length > 0 && <span className="tab-count">{candidates.length}</span>}</button>)}</div>
-      <div className="detail-content" role="tabpanel">
-        {detailQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={17} />Loading printer details…</div> : detailTab === 'status' ? <div className="status-layout"><div className="status-list"><div className="status-row"><span className={`status-icon ${toneFor(selected)}`}><i /></span><span className="status-label">Overall</span><strong>{statusLabel(selected)}</strong></div>{Object.entries(selected.current_observation.components ?? { printer: selected.current_observation.operational_status ?? 'unknown' }).map(([component, value]) => <div className="status-row" key={component}><span className={`status-icon ${value === 'error' || value === 'critical' ? 'danger' : value === 'warning' ? 'warning' : 'success'}`}><i /></span><span className="status-label">{component}</span><strong className="status-description">{value}</strong></div>)}{detail?.alerts.filter(item => !item.resolved_at).map(alert => <div className="active-alert" key={alert.id}><AlertTriangle size={16} /><span><strong>{alert.severity}</strong>{alert.message}</span></div>)}</div><aside className="diagnostic-box"><div className="diagnostic-title"><span>Collection details</span><span className="diagnostic-badge">{selected.current_observation.communication_status ?? (selected.current_observation.last_success_at ? 'reachable' : 'waiting')}</span></div><p>{selected.current_observation.last_error || 'No collection errors reported.'}</p><small>Readings update every 60 seconds. The last successful values stay visible if a printer goes offline.</small></aside></div> : detailTab === 'supplies' ? <div className="supplies-layout"><div><div className="subsection-heading"><h3>Toner & ink</h3><span>{tonerSupplies.length} supplies</span></div>{tonerSupplies.length ? tonerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />) : <p className="empty-copy">No toner readings yet. Numeric levels remain unknown until a printer reports them.</p>}</div><div className="other-supplies"><div className="subsection-heading"><h3>Other components</h3><span>{otherSupplies.length}</span></div>{otherSupplies.length ? otherSupplies.map(item => <div className="component-supply" key={item.key}><span>{item.name}</span><span className="component-state">{typeof item.percent === 'number' ? `${item.percent}%` : item.state ?? 'Status reported'}</span></div>) : <p className="empty-copy">No other monitored components.</p>}</div></div> : <div className="replacement-layout"><div className="subsection-heading"><div><h3>Replacement history</h3><p>Confirm suggestions before they become part of the record.</p></div><button className="button secondary small" onClick={() => setMessage('Select a toner supply to record a replacement below.')}><Plus size={14} /> Record replacement</button></div>{candidates.length > 0 && <div className="candidate-list"><h4>Suggested replacements</h4>{candidates.map(candidate => <CandidateRow key={candidate.id} candidate={candidate} onConfirm={() => candidateMutation.mutate({ candidate, confirm: true })} onDismiss={() => candidateMutation.mutate({ candidate, confirm: false })} />)}</div>}<ReplacementForm supplies={tonerSupplies} onSubmit={saveManualReplacement} />{replacementsQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={16} />Loading history…</div> : replacementsQuery.data?.items.length ? <div className="history-list">{replacementsQuery.data.items.map(item => <div className="history-row" key={item.id}><span className="history-check"><Check size={14} /></span><span><strong>{item.supply_name}</strong><small>{item.note || 'Replacement confirmed'}</small></span><time>{formatTime(item.replaced_at)}</time></div>)}</div> : <div className="history-empty">No confirmed replacements recorded yet.</div>}</div>}
-      </div>
-    </section>}
 
     <footer className="footer"><span><span className="footer-dot" /> Data stored locally</span><span>Refresh interval 60 seconds</span></footer>
 
@@ -186,7 +252,9 @@ function App() {
         <label>Display name<input required maxLength={120} value={form.name} onChange={event => updateForm('name', event.target.value)} placeholder="e.g. Office copier" /></label><label>Printer IP address<input required inputMode="decimal" value={form.address} onChange={event => updateForm('address', event.target.value)} placeholder="192.168.1.25" /></label><div className="form-grid"><label>Location<input value={form.location} onChange={event => updateForm('location', event.target.value)} placeholder="Optional" /></label><label>Model<input value={form.model} onChange={event => updateForm('model', event.target.value)} placeholder="Detected automatically" /></label></div><div className="form-grid"><label>Collection mode<select value={form.collection_mode} onChange={event => updateForm('collection_mode', event.target.value)}><option value="auto">Automatic (SNMP, then web)</option><option value="snmp_only">SNMP only</option><option value="web_only">Web status only</option></select></label><label>Web adapter<select value={form.web_adapter} onChange={event => updateForm('web_adapter', event.target.value)}><option value="">Detect automatically</option><option value="hp_p2055">HP LaserJet P2055</option><option value="km_4422">Konica Minolta bizhub 4422</option><option value="km_758">Konica Minolta bizhub 758</option><option value="ricoh_im_c4510">Ricoh IM C4510</option></select></label></div><label>SNMP community<input type="password" autoComplete="new-password" value={form.community} onChange={event => updateForm('community', event.target.value)} placeholder={dialog === 'edit' ? 'Leave blank to keep current' : 'Optional; defaults to public'} /></label><p className="form-hint">Only IPv4 addresses in configured printer networks are accepted. Community strings are encrypted before storage.</p><div className="dialog-actions"><button type="button" className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button type="submit" className="button primary" disabled={addMutation.isPending || updateMutation.isPending}>{(addMutation.isPending || updateMutation.isPending) && <LoaderCircle className="spin" size={15} />}{dialog === 'edit' ? 'Save changes' : 'Add printer'}</button></div>
       </form>}
       {dialog === 'import' && <div className="form-stack"><p>CSV must include <code>name,address</code>. Optional columns: <code>location,collection_mode,web_adapter</code>.</p>{upload && <div className="file-chip"><Download size={15} />{upload.name}<span>{(upload.size / 1024).toFixed(1)} KB</span></div>}<div className="dialog-actions spread"><a className="text-link" href="/example-printers.csv" download>Download CSV example</a>{upload && <button className="button secondary" onClick={handlePreview}>Preview rows</button>}</div>{preview && <div className="import-preview"><strong>{preview.ready_count} ready</strong><span>{preview.duplicate_count} duplicates skipped</span><span>{preview.invalid_count} invalid</span><div className="preview-rows">{preview.items.map(item => <div className={`preview-row ${item.status}`} key={item.row}><span>Row {item.row}: {item.values.name || 'Unnamed'} · {item.values.address}</span><small>{item.errors.join('; ') || 'Ready to import'}</small></div>)}</div></div>}<div className="dialog-actions"><button className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button className="button primary" disabled={!preview?.ready_count || importMutation.isPending} onClick={() => upload && importMutation.mutate(upload)}>{importMutation.isPending ? 'Importing…' : `Import ${preview?.ready_count ?? 0} printers`}</button></div></div>}
-      {dialog === 'settings' && <form className="form-stack" onSubmit={saveSettings}><label>Poll interval, seconds<input name="poll_interval_seconds" type="number" min="30" max="3600" defaultValue={settingsQuery.data?.poll_interval_seconds ?? 60} /></label><label>Low toner warning threshold, percent<input name="low_toner_threshold" type="number" min="1" max="50" defaultValue={settingsQuery.data?.low_toner_threshold ?? 20} /></label><label>Discord webhook URL<input name="discord_webhook" type="password" autoComplete="new-password" placeholder={settingsQuery.data?.discord_configured ? 'Saved securely; enter a new URL to replace' : 'https://discord.com/api/webhooks/…'} /></label>{settingsQuery.data?.discord_configured && <label className="checkbox-label"><input name="clear_discord_webhook" type="checkbox" /> Clear saved webhook</label>}<p className="form-hint">Discord receives issue openings, severity changes, and recovery notices. The webhook URL is write-only and encrypted at rest.</p><div className="dialog-actions spread"><button type="button" className="button secondary" onClick={() => api.testNotification().then(() => setMessage('Discord test message queued')).catch(reason => setError(reason.message))}>Send test message</button><span /><button type="button" className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button type="submit" className="button primary">Save settings</button></div></form>}
+      {dialog === 'settings' && settingsQuery.isPending && <p className="form-hint">Loading monitor settings…</p>}
+      {dialog === 'settings' && settingsQuery.isError && !settingsQuery.data && <div className="form-error" role="alert">Could not load monitor settings. <button type="button" className="text-button" onClick={() => settingsQuery.refetch()}>Retry</button></div>}
+      {dialog === 'settings' && settingsQuery.data && <form className="form-stack" onSubmit={saveSettings}><label>Poll interval, seconds<input name="poll_interval_seconds" type="number" min="30" max="3600" defaultValue={settingsQuery.data?.poll_interval_seconds ?? 60} /></label><label>Low toner warning threshold, percent<input name="low_toner_threshold" type="number" min="1" max="50" defaultValue={settingsQuery.data?.low_toner_threshold ?? 20} /></label><label>Discord webhook URL<input name="discord_webhook" type="password" autoComplete="new-password" placeholder={settingsQuery.data?.discord_configured ? 'Saved securely; enter a new URL to replace' : 'https://discord.com/api/webhooks/…'} /></label>{settingsQuery.data?.discord_configured && <label className="checkbox-label"><input name="clear_discord_webhook" type="checkbox" /> Clear saved webhook</label>}<fieldset className="notification-options"><legend>Discord notifications</legend><label className="checkbox-label"><input name="discord_supply_low" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.supply_low ?? true} /> Toner or ink at 5% or lower</label><label className="checkbox-label"><input name="discord_supply_empty" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.supply_empty ?? true} /> Toner or ink is empty</label><label className="checkbox-label"><input name="discord_system_failure" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.system_failure ?? true} /> Printer system failure or unreachable</label><label className="checkbox-label"><input name="discord_paper_stop" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.paper_stop ?? true} /> Paper jam or confirmed paper stop</label></fieldset><p className="form-hint">Empty trays and low paper do not alert; paper jams and confirmed paper stops do. Supplies above 5% are ignored. The test message ignores these preferences. Your webhook is write-only and encrypted at rest.</p><div className="dialog-actions spread"><button type="button" className="button secondary" onClick={() => api.testNotification().then(() => setMessage('Discord test message queued')).catch(reason => setError(reason.message))}>Send test message</button><span /><button type="button" className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button type="submit" className="button primary" disabled={!settingsQuery.data}>Save settings</button></div></form>}
     </section></div>}
   </main>;
 }

@@ -8,11 +8,13 @@ from app.config import get_settings
 from app.collectors.snmp import _classify_supply
 from app.collectors.web import (
     _classify_status,
+    _alerts_from_text,
     collect_bizhub_4422,
     collect_bizhub_758,
     collect_hp,
     collect_ricoh_im_c4510,
 )
+from app.notification_policy import alert_notification_category
 
 
 def test_private_address_validation():
@@ -79,6 +81,9 @@ def test_status_parser_does_not_treat_sleep_as_fault():
 
 def test_supply_names_distinguish_waste_and_staple_from_toner():
     assert _classify_supply("Waste Toner Box")[0] == "waste_container"
+    assert _classify_supply("Receptacle", 4) == ("waste_container", None)
+    assert _classify_supply("Resttoner", 4) == ("waste_container", None)
+    assert _classify_supply("Resttoner") == ("waste_container", None)
     assert _classify_supply("Staple Cartridge")[0] == "other"
     assert _classify_supply("Black toner cartridge")[0] == "toner"
 
@@ -111,6 +116,13 @@ async def test_ricoh_parser_ignores_menu_warning_and_finds_empty_tray():
     assert result.components["system"] == "ready"
     assert result.components["kassette"] == "error"
     assert result.alerts[0]["message"] == "Paper tray is empty"
+
+
+def test_ricoh_parser_recognizes_danish_paper_stop_as_a_notification():
+    alerts = _alerts_from_text("Kassette 2 Papirstop")
+
+    assert len(alerts) == 1
+    assert alert_notification_category(alerts[0], "error") == "paper_stop"
 
 
 @pytest.mark.asyncio

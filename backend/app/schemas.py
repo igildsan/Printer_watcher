@@ -67,8 +67,16 @@ class ReplacementCreate(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class DiscordNotificationSettings(BaseModel):
+    supply_low: bool = True
+    supply_empty: bool = True
+    system_failure: bool = True
+    paper_stop: bool = True
+
+
 class SettingsUpdate(BaseModel):
     poll_interval_seconds: int | None = Field(default=None, ge=30, le=3600)
     low_toner_threshold: int | None = Field(default=None, ge=1, le=50)
     discord_webhook: str | None = Field(default=None, max_length=2000)
     clear_discord_webhook: bool = False
+    discord_notifications: DiscordNotificationSettings | None = None

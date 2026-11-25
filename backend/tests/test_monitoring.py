@@ -5,6 +5,8 @@ from sqlalchemy import select
 
 from app.models import (
     AlertEpisode,
+    AppSetting,
+    NotificationDelivery,
     PollRun,
     Printer,
     ReplacementCandidate,
@@ -236,6 +238,340 @@ def test_low_toner_alert_has_recovery_hysteresis(db_session):
     _reconcile_alerts(db_session, printer, observation(24), threshold=20)
     db_session.commit()
     assert alert.resolved_at is not None
+
+
+def test_discord_supply_alerts_only_queue_at_five_percent_and_when_empty(db_session):
+    printer = Printer(name="Discord supply fixture", address="192.168.1.229")
+    db_session.add(printer)
+    db_session.flush()
+
+    def observation(percent, state="ok"):
+        return monitoring.Collected(
+            "test",
+            supplies=[
+                {
+                    "key": "toner:black",
+                    "name": "Black toner",
+                    "kind": "toner",
+                    "percent": percent,
+                    "state": state,
+                }
+            ],
+            observed_sections=["alerts", "supplies"],
+        )
+
+    _reconcile_alerts(db_session, printer, observation(20), threshold=20)
+    db_session.commit()
+    assert db_session.query(NotificationDelivery).count() == 0
+
+    _reconcile_alerts(db_session, printer, observation(5), threshold=20)
+    db_session.commit()
+    low_delivery = db_session.query(NotificationDelivery).one()
+    assert low_delivery.payload["notification_category"] == "supply_low"
+    assert low_delivery.payload["message"] == "Black toner is at 5%"
+
+    _reconcile_alerts(db_session, printer, observation(4), threshold=20)
+    db_session.commit()
+    assert db_session.query(NotificationDelivery).count() == 1
+
+    _reconcile_alerts(db_session, printer, observation(0, "empty"), threshold=20)
+    db_session.commit()
+    assert {
+        row.payload["notification_category"]
+        for row in db_session.query(NotificationDelivery).all()
+    } == {"supply_low", "supply_empty"}
+
+
+def test_waste_toner_capacity_is_not_classified_as_low_toner(db_session):
+    printer = Printer(name="Ricoh waste toner fixture", address="192.168.1.233")
+    result = monitoring.Collected(
+        "snmp",
+        supplies=[
+            {
+                "key": "toner:waste",
+                "name": "Resttoner",
+                "kind": "waste_container",
+                "percent": 5,
+                "state": "ok",
+            }
+        ],
+        observed_sections=["supplies", "alerts"],
+    )
+
+    assert monitoring._normalize_alerts(printer, result, threshold=20) == {}
+
+
+def test_discord_supply_notifications_preserve_each_low_supply(db_session):
+    printer = Printer(name="Multiple supply fixture", address="192.168.1.231")
+    db_session.add(printer)
+    db_session.flush()
+    result = monitoring.Collected(
+        "test",
+        supplies=[
+            {
+                "key": "toner:cyan",
+                "name": "Cyan toner",
+                "kind": "toner",
+                "percent": 5,
+                "state": "ok",
+            },
+            {
+                "key": "toner:magenta",
+                "name": "Magenta toner",
+                "kind": "toner",
+                "percent": 4,
+                "state": "ok",
+            },
+        ],
+        observed_sections=["supplies"],
+    )
+
+    _reconcile_alerts(db_session, printer, result, threshold=20)
+    db_session.commit()
+
+    assert {
+        row.payload["message"] for row in db_session.query(NotificationDelivery).all()
+    } == {"Cyan toner is at 5%", "Magenta toner is at 4%"}
+
+
+def test_discord_low_supply_alert_sends_once_until_the_issue_resolves(db_session):
+    printer = Printer(name="Supply episode fixture", address="192.168.1.232")
+    db_session.add(printer)
+    db_session.flush()
+
+    def observation(percent):
+        return monitoring.Collected(
+            "test",
+            supplies=[
+                {
+                    "key": "toner:black",
+                    "name": "Black toner",
+                    "kind": "toner",
+                    "percent": percent,
+                    "state": "ok",
+                }
+            ],
+            observed_sections=["alerts", "supplies"],
+        )
+
+    _reconcile_alerts(db_session, printer, observation(5), threshold=20)
+    _reconcile_alerts(db_session, printer, observation(10), threshold=20)
+    _reconcile_alerts(db_session, printer, observation(5), threshold=20)
+    db_session.commit()
+
+    assert db_session.query(NotificationDelivery).count() == 1
+
+
+def test_discord_paper_and_system_alerts_ignore_empty_trays_but_notify_stops(
+    db_session,
+):
+    printer = Printer(name="Discord failure fixture", address="192.168.1.230")
+    db_session.add(printer)
+    db_session.flush()
+
+    spare_tray = monitoring.Collected(
+        "snmp",
+        operational_status="error",
+        alerts=[
+            {"key": "snmp:tray3", "severity": "error", "message": "No Paper Tray3"},
+            {"key": "snmp:tray4", "severity": "warning", "message": "Paper tray low"},
+        ],
+        observed_sections=["alerts"],
+    )
+    _reconcile_alerts(db_session, printer, spare_tray, threshold=20)
+    db_session.commit()
+    assert db_session.query(NotificationDelivery).count() == 0
+
+    empty_tray = monitoring.Collected(
+        "web",
+        operational_status="error",
+        alerts=[
+            {
+                "key": "web:paper-out",
+                "severity": "error",
+                "message": "Paper tray is empty",
+            }
+        ],
+        observed_sections=["alerts"],
+    )
+    _reconcile_alerts(db_session, printer, empty_tray, threshold=20)
+    db_session.commit()
+    assert db_session.query(NotificationDelivery).count() == 0
+
+    paper_stop = monitoring.Collected(
+        "web",
+        operational_status="error",
+        alerts=[
+            {
+                "key": "web:paper-jam",
+                "severity": "error",
+                "message": "Paper jam in tray 2",
+            }
+        ],
+        observed_sections=["alerts"],
+    )
+    _reconcile_alerts(db_session, printer, paper_stop, threshold=20)
+    db_session.commit()
+    paper_delivery = db_session.query(NotificationDelivery).one()
+    assert paper_delivery.payload["notification_category"] == "paper_stop"
+    assert paper_delivery.payload["message"] == "Paper jam in tray 2"
+
+    system_failure = monitoring.Collected(
+        "snmp",
+        operational_status="error",
+        alerts=[
+            {
+                "key": "snmp:system",
+                "severity": "error",
+                "message": "Fuser system failure",
+            }
+        ],
+        observed_sections=["alerts"],
+    )
+    _reconcile_alerts(db_session, printer, system_failure, threshold=20)
+    db_session.commit()
+    deliveries = db_session.query(NotificationDelivery).all()
+    assert [row.payload["notification_category"] for row in deliveries] == [
+        "paper_stop",
+        "system_failure",
+    ]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Paper tray is empty",
+        "Paper out",
+        "Paper exhausted",
+        "No Paper Tray3",
+        "Der mangler papir",
+        "Papir opbrugt",
+    ],
+)
+def test_empty_tray_messages_are_not_classified_as_paper_stops(message):
+    alert = {"key": "web:paper-out", "severity": "error", "message": message}
+
+    assert monitoring.alert_notification_category(alert, "error") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", [None, "supply_low"])
+async def test_delivery_suppresses_uncategorized_or_disabled_automatic_alerts(
+    db_session, monkeypatch, category
+):
+    from app import database
+
+    db_session.add(
+        AppSetting(key="discord_notifications", value={"value": {"supply_low": False}})
+    )
+    db_session.add(
+        AppSetting(
+            key="discord_webhook",
+            value={"encrypted": "not needed for a suppressed message"},
+        )
+    )
+    db_session.add(
+        NotificationDelivery(
+            event_key=f"suppressed:{category}",
+            payload={
+                "printer": "Test printer",
+                "message": "Test alert",
+                "notification_category": category,
+            },
+        )
+    )
+    db_session.commit()
+    monkeypatch.setattr(database, "SessionLocal", lambda: db_session)
+
+    await monitoring.deliver_pending()
+
+    delivery = db_session.query(NotificationDelivery).one()
+    assert delivery.status == "disabled"
+    assert delivery.attempts == 0
+
+
+def test_discord_alert_message_is_readable_and_uses_discord_local_time():
+    payload = {
+        "printer": "Lokale62",
+        "address": "192.168.12.39",
+        "severity": "warning",
+        "transition": "opened",
+        "message": "Black toner is at 17%",
+        "timestamp": "2026-11-25T09:55:38.621260+00:00",
+    }
+
+    content = monitoring._format_discord_message(payload)
+
+    assert content.startswith("🟠 **WARNING — Lokale62**")
+    assert "New issue: Black toner is at 17%" in content
+    assert "**Printer IP:** `192.168.12.39`" in content
+    assert "<t:" in content and ":f>" in content
+    assert payload["timestamp"] not in content
+
+    payload["transition"] = "recovered"
+    recovered = monitoring._format_discord_message(payload)
+    assert recovered.startswith("✅ **RECOVERED — Lokale62**")
+    assert "Issue cleared: Black toner is at 17%" in recovered
+
+
+@pytest.mark.asyncio
+async def test_manual_test_delivery_ignores_alert_preferences(db_session, monkeypatch):
+    from app import database
+    from app.security import encrypt_secret
+
+    sent = []
+    webhook = "https://discord.com/api/webhooks/123/test"
+
+    class FakeResponse:
+        status_code = 204
+        headers = {}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, json):
+            sent.append((url, json))
+            return FakeResponse()
+
+    db_session.add(
+        AppSetting(
+            key="discord_notifications",
+            value={
+                "value": {
+                    "supply_low": False,
+                    "supply_empty": False,
+                    "system_failure": False,
+                    "paper_stop": False,
+                }
+            },
+        )
+    )
+    db_session.add(
+        AppSetting(key="discord_webhook", value={"encrypted": encrypt_secret(webhook)})
+    )
+    db_session.add(
+        NotificationDelivery(
+            event_key="manual-test",
+            payload={"message": "Test notification", "notification_category": "test"},
+        )
+    )
+    db_session.commit()
+    monkeypatch.setattr(database, "SessionLocal", lambda: db_session)
+    monkeypatch.setattr(monitoring.httpx, "AsyncClient", FakeClient)
+
+    await monitoring.deliver_pending()
+
+    delivery = db_session.query(NotificationDelivery).one()
+    assert delivery.status == "delivered"
+    assert sent[0][0] == webhook
+    assert sent[0][1]["content"].startswith("🧪 **Printer Watcher test**")
 
 
 def test_toner_level_jump_creates_one_replacement_suggestion(db_session):

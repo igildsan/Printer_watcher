@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router
 from app.config import get_settings
 from app.database import Base, engine
+from app.security import _fernet
 from app.services.monitoring import notification_loop, polling_loop, retention_loop
 from app import models  # noqa: F401
 
@@ -17,6 +18,7 @@ from app import models  # noqa: F401
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    _fernet()
     if settings.database_url.startswith("sqlite:////"):
         Path(settings.database_url.removeprefix("sqlite:////")).parent.mkdir(
             parents=True, exist_ok=True

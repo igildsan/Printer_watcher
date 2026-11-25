@@ -29,6 +29,7 @@ from app.models import (
     ReplacementRecord,
     SupplyReading,
 )
+from app.notification_policy import discord_notification_preferences
 from app.schemas import (
     PrinterCreate,
     PrinterOut,
@@ -641,6 +642,7 @@ def get_settings(db: Session = Depends(get_db)):
         "poll_interval_seconds": _setting(db, "poll_interval_seconds", 60),
         "low_toner_threshold": _setting(db, "low_toner_threshold", 20),
         "discord_configured": webhook is not None,
+        "discord_notifications": discord_notification_preferences(db),
     }
 
 
@@ -649,6 +651,7 @@ def update_settings(body: SettingsUpdate, db: Session = Depends(get_db)):
     values = body.model_dump(exclude_unset=True)
     webhook = values.pop("discord_webhook", None)
     clear_webhook = values.pop("clear_discord_webhook", False)
+    discord_notifications = values.pop("discord_notifications", None)
     if webhook:
         parsed = urlparse(webhook)
         if (
@@ -672,6 +675,10 @@ def update_settings(body: SettingsUpdate, db: Session = Depends(get_db)):
         record = db.get(AppSetting, "discord_webhook")
         if record:
             db.delete(record)
+    if discord_notifications is not None:
+        current = discord_notification_preferences(db)
+        current.update(discord_notifications)
+        db.merge(AppSetting(key="discord_notifications", value={"value": current}))
     for key, value in values.items():
         db.merge(AppSetting(key=key, value={"value": value}))
     db.commit()
@@ -726,6 +733,7 @@ def test_notification(db: Session = Depends(get_db)):
             "severity": "info",
             "message": "Discord notifications are configured.",
             "transition": "test",
+            "notification_category": "test",
         },
     )
     db.add(row)

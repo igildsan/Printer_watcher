@@ -5,30 +5,20 @@ A local web dashboard for printer status, toner, errors, and replacement history
 ## Start on a local server
 
 1. Install Docker Engine and the Docker Compose plugin on a host that can reach the printer network over HTTP and UDP/161.
-2. Copy `.env.example` to `.env`.
-3. Generate an encryption key and put it in `.env`:
+2. From the repository directory, start the app:
 
    ```powershell
-   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   docker compose up
    ```
 
-   If Python does not have `cryptography` installed, generate the value with the application image:
+3. Open `http://localhost:8080` on the host, or `http://<server-address>:8080` from a browser on the trusted LAN.
+4. Choose **Import CSV** and use `example-printers.csv`, or add printers individually. The sample CSV contains the seven IP addresses and model adapters found in the supplied screenshots; remove rows for printers you do not want to monitor.
 
-   ```powershell
-   docker build -t printer-watcher .
-   docker run --rm --entrypoint python printer-watcher -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-   ```
+The first run builds the image, applies database migrations, and generates an encryption key at `/data/encryption.key`. The key and database stay in the Docker volume across container restarts and recreation. No `.env`, local Python, or local Node.js installation is required.
 
-   Keep the same key after setup; saved SNMP and Discord secrets cannot be decrypted without it.
+Use `docker compose up -d` to run in the background and `docker compose down` to stop. After updating the source, use `docker compose up --build` to rebuild the image.
 
-4. Start the app:
-
-   ```powershell
-   docker compose up -d --build
-   ```
-
-5. Open `http://<server-address>:8080` from a browser on the trusted LAN.
-6. Choose **Import CSV** and use `example-printers.csv`, or add printers individually. The sample CSV contains the seven IP addresses and model adapters found in the supplied screenshots; remove rows for printers you do not want to monitor.
+To customize the port or other settings, optionally copy `.env.example` to `.env`. An explicit `APP_ENCRYPTION_KEY` overrides the generated key. **Existing installations must keep their original `APP_ENCRYPTION_KEY`** so saved SNMP and Discord secrets remain readable.
 
 The app is open to users who can reach its port. Restrict that port using your server firewall to the trusted LAN. The application itself has no login.
 
@@ -68,7 +58,13 @@ Restore an integrity-checked backup:
 ./scripts/restore.ps1 -Backup ./backups/printer-watcher-20261125-120000.db
 ```
 
-Back up `.env` separately and keep its encryption key with the database backup. Without that key, encrypted SNMP community strings and Discord settings are unusable.
+The backup script copies the database only. For installations using the generated key, also copy it to your secure backup location:
+
+```powershell
+docker compose cp printer-watcher:/data/encryption.key ./backups/encryption.key
+```
+
+When restoring to a new volume, restore the matching key before starting the app (or set `APP_ENCRYPTION_KEY` to that key). For installations using an explicit key, back up `.env` separately. Without the matching key, encrypted SNMP community strings and Discord settings are unusable. `docker compose down -v` deletes the data volume, including the generated key and database.
 
 ## Development and checks
 
@@ -112,4 +108,4 @@ The Vite development server proxies `/api` to port 8000. Browser tests use a sep
 
 ## CI
 
-GitHub Actions checks backend lint/format/tests, frontend lint/types/build/audit, Playwright browser tests, and Docker Compose startup/readiness. CI uses only local test data and does not send messages to a real Discord webhook.
+GitHub Actions checks backend lint/format/tests, frontend lint/types/build/audit, Playwright browser tests, and Docker Compose startup without `.env` or a supplied encryption key. The container job runs Playwright against the built dashboard, recreates the container, and verifies that saved printer data and encrypted secrets survive. CI uses only local test data and does not send messages to a real Discord webhook.

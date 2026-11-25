@@ -58,7 +58,47 @@ def test_settings_hide_webhook_and_require_discord_url(client):
     assert saved.status_code == 200
     assert saved.json()["discord_configured"] is True
     assert "discord_webhook" not in saved.text
+    client.patch(
+        "/api/settings",
+        json={
+            "discord_notifications": {
+                "supply_low": False,
+                "supply_empty": False,
+                "system_failure": False,
+                "paper_stop": False,
+            }
+        },
+    )
     assert client.post("/api/notifications/test").status_code == 202
+    delivery = client.get("/api/notification-deliveries").json()["items"][0]
+    assert delivery["payload"]["notification_category"] == "test"
+
+
+def test_discord_notification_preferences_default_on_and_patch_independently(client):
+    defaults = client.get("/api/settings").json()["discord_notifications"]
+    assert defaults == {
+        "supply_low": True,
+        "supply_empty": True,
+        "system_failure": True,
+        "paper_stop": True,
+    }
+
+    saved = client.patch(
+        "/api/settings", json={"discord_notifications": {"supply_low": False}}
+    )
+    assert saved.status_code == 200
+    assert saved.json()["discord_notifications"] == {
+        "supply_low": False,
+        "supply_empty": True,
+        "system_failure": True,
+        "paper_stop": True,
+    }
+
+    unchanged = client.patch("/api/settings", json={"poll_interval_seconds": 90})
+    assert (
+        unchanged.json()["discord_notifications"]
+        == saved.json()["discord_notifications"]
+    )
 
 
 def test_cross_origin_mutation_is_rejected(client):

@@ -67,6 +67,18 @@ export type Replacement = {
 };
 
 export type Page<T> = { items: T[]; total: number; page: number; page_size: number };
+export type DiscordNotificationPreferences = {
+  supply_low: boolean;
+  supply_empty: boolean;
+  system_failure: boolean;
+  paper_stop: boolean;
+};
+export type Settings = {
+  poll_interval_seconds: number;
+  low_toner_threshold: number;
+  discord_configured: boolean;
+  discord_notifications: DiscordNotificationPreferences;
+};
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, options);
@@ -89,8 +101,8 @@ export const api = {
   confirmCandidate: (id: string) => request<Replacement>(`/api/replacement-candidates/${id}/confirm`, { method: 'POST' }),
   dismissCandidate: (id: string) => request<Candidate>(`/api/replacement-candidates/${id}/dismiss`, { method: 'POST' }),
   addReplacement: (id: string, input: Record<string, unknown>) => request<Replacement>(`/api/printers/${id}/replacements`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
-  getSettings: () => request<{ poll_interval_seconds: number; low_toner_threshold: number; discord_configured: boolean }>('/api/settings'),
-  saveSettings: (input: Record<string, unknown>) => request<{ poll_interval_seconds: number; low_toner_threshold: number; discord_configured: boolean }>('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
+  getSettings: () => request<Settings>('/api/settings'),
+  saveSettings: (input: Record<string, unknown>) => request<Settings>('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
   testNotification: () => request<{ status: string }>('/api/notifications/test', { method: 'POST' }),
   previewImport: (file: File) => { const form = new FormData(); form.append('file', file); return request<{ items: { row: number; values: Record<string, string>; errors: string[]; status: string }[]; ready_count: number; invalid_count: number; duplicate_count: number }>('/api/import/preview', { method: 'POST', body: form }); },
   commitImport: (file: File) => { const form = new FormData(); form.append('file', file); return request<{ created: Printer[]; skipped_duplicates: number }>('/api/import/commit', { method: 'POST', body: form }); },

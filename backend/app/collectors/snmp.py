@@ -40,6 +40,7 @@ async def collect_snmp(address: str, community: str = "public") -> Collected:
 
     # Printer-MIB supplies table. Each row is keyed by the final table index.
     columns = {
+        "type": "1.3.6.1.2.1.43.11.1.1.5",
         "description": "1.3.6.1.2.1.43.11.1.1.6",
         "unit": "1.3.6.1.2.1.43.11.1.1.7",
         "capacity": "1.3.6.1.2.1.43.11.1.1.8",
@@ -58,6 +59,8 @@ async def collect_snmp(address: str, community: str = "public") -> Collected:
                 lookupMib=False,
             ):
                 if error or status:
+                    if name == "type":
+                        break
                     raise RuntimeError(str(error or status))
                 for var_bind in var_binds:
                     object_id, value = var_bind
@@ -88,7 +91,7 @@ async def collect_snmp(address: str, community: str = "public") -> Collected:
             if level is not None and capacity and capacity > 0 and level >= 0
             else None
         )
-        kind, color = _classify_supply(name)
+        kind, color = _classify_supply(name, row.get("type"))
         supplies.append(
             {
                 "key": index,
@@ -182,12 +185,22 @@ def _integer(value: str | None) -> int | None:
         return None
 
 
-def _classify_supply(name: str) -> tuple[str, str | None]:
+def _classify_supply(
+    name: str, supply_type: int | str | None = None
+) -> tuple[str, str | None]:
     label = name.casefold()
+    type_label = str(supply_type).casefold() if supply_type is not None else ""
     color = next(
         (item for item in ("black", "cyan", "magenta", "yellow") if item in label), None
     )
-    if "waste" in label:
+    # Printer-MIB type 4 is a waste toner receptacle. For receptacles, level
+    # reports the remaining space, so the normal level/capacity calculation is correct.
+    if (
+        _integer(type_label) == 4
+        or "wastetoner" in type_label
+        or "waste" in label
+        or "resttoner" in label
+    ):
         return "waste_container", color
     if "staple" in label:
         return "other", color
