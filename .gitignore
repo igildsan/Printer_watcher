@@ -12,6 +12,7 @@ frontend/dist/
 static/
 frontend/playwright-report/
 frontend/test-results/
+frontend/test-results-windows/
 *.tsbuildinfo
 data/
 *.db
@@ -19,3 +20,5 @@ data/
 *.db-wal
 .coverage
 htmlcov/
+/build/
+/dist/

@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -109,14 +110,18 @@ async def response_security(request: Request, call_next):
     return response
 
 
+static_dir = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2])) / "static"
+)
+
+
 @app.get("/", include_in_schema=False)
 def frontend_index():
-    index = Path(__file__).resolve().parents[2] / "static" / "index.html"
+    index = static_dir / "index.html"
     if index.exists():
         return FileResponse(index)
     return {"name": "Printer Watcher", "status": "frontend build is not installed"}
 
 
-static_dir = Path(__file__).resolve().parents[2] / "static"
 if static_dir.exists():
     app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")

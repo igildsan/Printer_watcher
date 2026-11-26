@@ -7,9 +7,10 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty false",
-    "lint": "eslint src e2e container-tests",
+    "lint": "eslint src e2e container-tests windows-tests playwright.windows.config.ts",
     "test:e2e": "playwright test",
-    "test:container": "playwright test --config playwright.container.config.ts"
+    "test:container": "playwright test --config playwright.container.config.ts",
+    "test:windows": "playwright test --config playwright.windows.config.ts"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "^1.2.1",

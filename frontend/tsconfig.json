@@ -17,5 +17,5 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true
   },
-  "include": ["src", "e2e", "vite.config.ts", "playwright.config.ts"]
+  "include": ["src", "e2e", "windows-tests", "vite.config.ts", "playwright.config.ts", "playwright.windows.config.ts"]
 }

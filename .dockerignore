@@ -8,6 +8,7 @@ venv
 **/.ruff_cache
 **/playwright-report
 **/test-results
+**/test-results-windows
 frontend/dist
 static
 .env
@@ -15,3 +16,5 @@ static
 *.db
 *.db-shm
 *.db-wal
+/build
+/dist

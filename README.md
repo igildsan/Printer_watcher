@@ -1,6 +1,34 @@
 # Printer Watcher
 
-A local web dashboard for printer status, toner, errors, and replacement history. It runs in Docker, stores its data in a local SQLite volume, and reads printer status over the LAN. Discord is optional and is used only for notifications.
+A local web dashboard for printer status, toner, errors, and replacement history. It stores data in SQLite and reads printer status over the LAN. Discord is optional and is used only for notifications.
+
+## Run on Windows
+
+1. Get `PrinterWatcher.exe` from the `PrinterWatcher-windows-x64` artifact in a successful GitHub Actions CI run, or build it with the steps below.
+2. Double-click `PrinterWatcher.exe`. It opens the dashboard in your default browser at `http://127.0.0.1:8765`. The executable includes the UI and server and runs without administrator rights, Python, Node.js, or Docker.
+3. Leave the console open while monitoring. Press `Ctrl+C` in that window to stop the app. From a terminal, you can use `PrinterWatcher.exe --no-browser` to leave the browser closed.
+
+This build targets x64 PCs running Windows 10 or 11. Windows 11 on Arm can emulate x64 apps. Printer Watcher has been tested on x64 Windows 11. The executable is unsigned.
+
+The Windows dashboard is accessible from the same PC. That PC needs network access to the printers. The app automatically creates its database and encryption key in `%LOCALAPPDATA%\Printer Watcher`. It also reads an optional `.env` from that directory. To back up a Windows installation, stop the app and copy the data directory. Replace the executable to upgrade and keep the data directory.
+
+### Build the Windows executable
+
+On x64 Windows with Python 3.13 and Node.js 22, run from the repository root:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+.\scripts\build-windows.ps1
+```
+
+The result is `dist/PrinterWatcher.exe`. To smoke-test that exact executable:
+
+```powershell
+cd frontend
+npx playwright install chromium
+npm run test:windows
+```
 
 ## Start on a local server
 
