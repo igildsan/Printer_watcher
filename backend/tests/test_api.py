@@ -28,6 +28,98 @@ def test_printer_list_search_attention_and_archive(client):
     assert client.get("/api/printers").json()["total"] == 0
 
 
+def test_printer_list_sorts_by_lowest_numeric_supply_and_keeps_unknown_last(
+    client, db_session
+):
+    from app.models import Printer
+
+    fixtures = [
+        ("20 percent B", "192.168.12.31", [{"kind": "toner", "percent": 20}]),
+        ("Zero percent", "192.168.12.32", [{"kind": "toner", "percent": 0}]),
+        ("100 percent", "192.168.12.33", [{"kind": "ink", "percent": 100}]),
+        (
+            "Unknown",
+            "192.168.12.34",
+            [
+                {"kind": "toner", "percent": None},
+                {"kind": "waste_container", "percent": 1},
+            ],
+        ),
+        ("5 percent", "192.168.12.35", [{"kind": "ink", "percent": 5}]),
+        (
+            "20 percent A",
+            "192.168.12.36",
+            [
+                {"kind": "ink", "percent": 20},
+                {"kind": "toner", "percent": 80},
+            ],
+        ),
+        ("Waste only", "192.168.12.37", [{"kind": "waste_container", "percent": 0}]),
+    ]
+    for name, address, supplies in fixtures:
+        response = client.post("/api/printers", json={"name": name, "address": address})
+        assert response.status_code == 201
+        printer = db_session.get(Printer, response.json()["id"])
+        printer.current_observation = {
+            "communication_status": "reachable",
+            "operational_status": "ready",
+            "supplies": supplies,
+        }
+    db_session.commit()
+
+    ascending = client.get("/api/printers?sort_by=min_toner&sort_order=asc").json()
+    assert [item["name"] for item in ascending["items"]] == [
+        "Zero percent",
+        "5 percent",
+        "20 percent A",
+        "20 percent B",
+        "100 percent",
+        "Unknown",
+        "Waste only",
+    ]
+
+    descending = client.get("/api/printers?sort_by=min_toner&sort_order=desc").json()
+    assert [item["name"] for item in descending["items"]] == [
+        "100 percent",
+        "20 percent A",
+        "20 percent B",
+        "5 percent",
+        "Zero percent",
+        "Unknown",
+        "Waste only",
+    ]
+
+    second_page = client.get(
+        "/api/printers?sort_by=min_toner&sort_order=asc&page=2&page_size=2"
+    ).json()
+    assert [item["name"] for item in second_page["items"]] == [
+        "20 percent A",
+        "20 percent B",
+    ]
+    assert second_page["total"] == 7
+
+    filtered = client.get(
+        "/api/printers?search=percent&sort_by=min_toner&sort_order=asc"
+    ).json()
+    assert [item["name"] for item in filtered["items"]] == [
+        "Zero percent",
+        "5 percent",
+        "20 percent A",
+        "20 percent B",
+        "100 percent",
+    ]
+
+    attention_only = client.get(
+        "/api/printers?attention_needed=true&sort_by=min_toner&sort_order=asc"
+    ).json()
+    assert [item["name"] for item in attention_only["items"]] == [
+        "Zero percent",
+        "5 percent",
+        "20 percent A",
+        "20 percent B",
+    ]
+
+
 def test_csv_import_preview_and_commit(client):
     csv_content = "name,address,model\nIT,192.168.12.30,HP LaserJet P2055dn\nLibrary,192.168.12.36,Konica Minolta bizhub 4422\n"
     preview = client.post(

@@ -340,3 +340,78 @@ test('lets each Discord alert category be selected and persisted', async ({ page
     paper_stop: false,
   });
 });
+
+test('sorts printers by supply level from the Supplies heading and dropdown', async ({ page }) => {
+  const printers = [
+    { id: 'supply-amber', name: 'Amber printer', percent: 20 },
+    { id: 'supply-blue', name: 'Blue printer', percent: null },
+    { id: 'supply-cedar', name: 'Cedar printer', percent: 100 },
+    { id: 'supply-dusk', name: 'Dusk printer', percent: 5 },
+  ].map((printer, index) => ({
+    ...printer,
+    address: `192.168.1.${220 + index}`,
+    model: 'Test printer',
+    collection_mode: 'web_only',
+    enabled: true,
+    consecutive_failures: 0,
+    current_observation: {
+      operational_status: 'ready',
+      communication_status: 'reachable',
+      supplies: [{ key: 'black', name: 'Black toner', kind: 'toner', percent: printer.percent }],
+    },
+    active_alert_count: 0,
+    low_toner: false,
+    status: 'ready',
+    min_toner: printer.percent,
+    stale: false,
+  }));
+  const sortRequests: { sortBy: string | null; sortOrder: string | null }[] = [];
+  await page.route('**/api/printers?*', async route => {
+    const url = new URL(route.request().url());
+    const sortBy = url.searchParams.get('sort_by');
+    const sortOrder = url.searchParams.get('sort_order');
+    sortRequests.push({ sortBy, sortOrder });
+    const items = [...printers].sort((left, right) => {
+      if (sortBy !== 'min_toner') return left.name.localeCompare(right.name);
+      if (left.min_toner === null) return right.min_toner === null ? left.name.localeCompare(right.name) : 1;
+      if (right.min_toner === null) return -1;
+      return (sortOrder === 'desc' ? right.min_toner - left.min_toner : left.min_toner - right.min_toner)
+        || left.name.localeCompare(right.name);
+    });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ items, total: items.length, page: 1, page_size: 50 }),
+    });
+  });
+
+  const names = () => page.locator('.printer-table .printer-name-cell strong').allTextContents();
+  await page.goto('/');
+  await expect.poll(names).toEqual(['Amber printer', 'Blue printer', 'Cedar printer', 'Dusk printer']);
+
+  const supplyHeading = page.getByRole('button', { name: /sort by supplies/i });
+  await supplyHeading.focus();
+  await supplyHeading.press('Enter');
+  await expect.poll(names).toEqual(['Dusk printer', 'Amber printer', 'Cedar printer', 'Blue printer']);
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'min_toner', sortOrder: 'asc' });
+  await expect(page.getByLabel('Sort printers')).toHaveValue('min_toner_asc');
+  await expect(page.locator('th').filter({ has: supplyHeading })).toHaveAttribute('aria-sort', 'ascending');
+
+  await supplyHeading.click();
+  await expect.poll(names).toEqual(['Cedar printer', 'Amber printer', 'Dusk printer', 'Blue printer']);
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'min_toner', sortOrder: 'desc' });
+  await expect(page.getByLabel('Sort printers')).toHaveValue('min_toner_desc');
+  await expect(page.locator('th').filter({ has: supplyHeading })).toHaveAttribute('aria-sort', 'descending');
+
+  await page.getByLabel('Sort printers').selectOption('min_toner_asc');
+  await expect.poll(names).toEqual(['Dusk printer', 'Amber printer', 'Cedar printer', 'Blue printer']);
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'min_toner', sortOrder: 'asc' });
+
+  await page.getByLabel('Sort printers').selectOption('status');
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'status', sortOrder: 'asc' });
+  await expect(page.locator('th').filter({ has: supplyHeading })).toHaveAttribute('aria-sort', 'none');
+
+  await page.goto('/?sort=min_toner');
+  await expect(page.getByLabel('Sort printers')).toHaveValue('min_toner_asc');
+  await expect.poll(names).toEqual(['Dusk printer', 'Amber printer', 'Cedar printer', 'Blue printer']);
+});

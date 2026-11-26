@@ -172,13 +172,22 @@ def list_printers(
                 "message": "sort_order must be asc or desc",
             },
         )
-    rows.sort(
-        key=lambda row: (
-            row.get(sort_by) is None,
-            str(row.get(sort_by) or "").casefold(),
-        ),
-        reverse=reverse,
-    )
+    if sort_by == "min_toner":
+        rows.sort(
+            key=lambda row: (
+                row["min_toner"] is None,
+                (row["min_toner"] or 0) * (-1 if reverse else 1),
+                str(row["name"] or "").casefold(),
+            )
+        )
+    else:
+        rows.sort(
+            key=lambda row: (
+                row.get(sort_by) is None,
+                str(row.get(sort_by) or "").casefold(),
+            ),
+            reverse=reverse,
+        )
     total = len(rows)
     return _page(
         rows[(page - 1) * page_size : page * page_size], page, page_size, total

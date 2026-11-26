@@ -80,10 +80,14 @@ function Meter({ supply, threshold }: { supply: Supply; threshold: number }) {
 function App() {
   const queryClient = useQueryClient();
   const params = new URLSearchParams(window.location.search);
+  const initialSortBy = params.get('sort') ?? 'name';
   const [search, setSearch] = useState(params.get('q') ?? '');
   const [attention, setAttention] = useState(params.get('attention') === '1');
   const [selectedId, setSelectedId] = useState(params.get('printer') ?? '');
-  const [sortBy, setSortBy] = useState(params.get('sort') ?? 'name');
+  const [sortBy, setSortBy] = useState(initialSortBy);
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>(
+    initialSortBy === 'min_toner' && params.get('sort_order') === 'desc' ? 'desc' : 'asc',
+  );
   const [dialog, setDialog] = useState<Dialog>(null);
   const [detailTab, setDetailTab] = useState<Tab>('status');
   const [form, setForm] = useState(emptyForm);
@@ -92,7 +96,7 @@ function App() {
   const [upload, setUpload] = useState<File | null>(null);
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof api.previewImport>> | null>(null);
 
-  const queryString = useMemo(() => new URLSearchParams({ search, attention_needed: String(attention), sort_by: sortBy }).toString(), [search, attention, sortBy]);
+  const queryString = useMemo(() => new URLSearchParams({ search, attention_needed: String(attention), sort_by: sortBy, sort_order: sortOrder }).toString(), [search, attention, sortBy, sortOrder]);
   const printersQuery = useQuery({ queryKey: ['printers', queryString], queryFn: () => api.listPrinters(new URLSearchParams(queryString)), refetchInterval: 5000 });
   const printers = printersQuery.data?.items ?? [];
   const selected = printers.find(item => item.id === selectedId);
@@ -136,6 +140,22 @@ function App() {
   const detail = detailQuery.data;
   const activeAlerts = detail?.alerts.filter(alert => !alert.resolved_at) ?? [];
   const candidates = detail?.replacement_candidates ?? [];
+
+  function chooseSort(value: string) {
+    if (value === 'min_toner_asc' || value === 'min_toner_desc') {
+      setSortBy('min_toner');
+      setSortOrder(value === 'min_toner_desc' ? 'desc' : 'asc');
+      return;
+    }
+    setSortBy(value);
+    setSortOrder('asc');
+  }
+
+  function toggleSupplySort() {
+    const nextOrder = sortBy === 'min_toner' && sortOrder === 'asc' ? 'desc' : 'asc';
+    setSortBy('min_toner');
+    setSortOrder(nextOrder);
+  }
 
   function updateForm(key: keyof typeof emptyForm, value: string) { setForm(previous => ({ ...previous, [key]: value })); }
 
@@ -207,9 +227,9 @@ function App() {
     {(message || error || printersQuery.isError) && <div className={`notice ${error || printersQuery.isError ? 'notice-error' : 'notice-success'}`} role="status"><span>{error || (printersQuery.isError ? 'Could not load printers. Check the local server.' : message)}</span><button aria-label="Dismiss message" onClick={() => { setMessage(''); setError(''); }}><X size={15} /></button></div>}
 
     <section className="fleet-panel">
-      <div className="panel-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search printers" placeholder="Search by name, model, or address" value={search} onChange={event => setSearch(event.target.value)} /></div><button className={`filter-button ${attention ? 'active' : ''}`} onClick={() => setAttention(value => !value)} aria-pressed={attention}><Filter size={15} /> Needs attention{attention && <Check size={14} />}</button><div className="toolbar-spacer" /><label className="sort-control"><span>Sort</span><select aria-label="Sort printers" value={sortBy} onChange={event => setSortBy(event.target.value)}><option value="name">Name</option><option value="status">Status</option><option value="address">Address</option><option value="min_toner">Toner level</option></select><ChevronDown size={13} /></label><label className="import-button"><Download size={15} /> Import CSV<input type="file" accept=".csv,text/csv" aria-label="Import printer CSV" onChange={event => { setUpload(event.target.files?.[0] ?? null); setPreview(null); setDialog('import'); }} /></label></div>
+      <div className="panel-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search printers" placeholder="Search by name, model, or address" value={search} onChange={event => setSearch(event.target.value)} /></div><button className={`filter-button ${attention ? 'active' : ''}`} onClick={() => setAttention(value => !value)} aria-pressed={attention}><Filter size={15} /> Needs attention{attention && <Check size={14} />}</button><div className="toolbar-spacer" /><label className="sort-control"><span>Sort</span><select aria-label="Sort printers" value={sortBy === 'min_toner' ? `min_toner_${sortOrder}` : sortBy} onChange={event => chooseSort(event.target.value)}><option value="name">Name</option><option value="status">Status</option><option value="address">Address</option><option value="min_toner_asc">Supplies: lowest first</option><option value="min_toner_desc">Supplies: highest first</option></select><ChevronDown size={13} /></label><label className="import-button"><Download size={15} /> Import CSV<input type="file" accept=".csv,text/csv" aria-label="Import printer CSV" onChange={event => { setUpload(event.target.files?.[0] ?? null); setPreview(null); setDialog('import'); }} /></label></div>
 
-      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address or import your fleet from a CSV file.'}</p>{!search && !attention && <button className="button primary" onClick={openAdd}><Plus size={16} /> Add your first printer</button>}</div> : <div className="table-scroll"><table className="printer-table"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><thead><tr><th>Printer</th><th>Address</th><th>Model</th><th>System status</th><th>Current issue</th><th>Supplies</th><th>Last seen</th></tr></thead><tbody>{printers.map(printer => {
+      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address or import your fleet from a CSV file.'}</p>{!search && !attention && <button className="button primary" onClick={openAdd}><Plus size={16} /> Add your first printer</button>}</div> : <div className="table-scroll"><table className="printer-table"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><thead><tr><th>Printer</th><th>Address</th><th>Model</th><th>System status</th><th>Current issue</th><th aria-sort={sortBy === 'min_toner' ? sortOrder === 'asc' ? 'ascending' : 'descending' : 'none'}><button type="button" className={`sort-heading ${sortBy === 'min_toner' ? `active ${sortOrder}` : ''}`} aria-label={`Sort by supplies${sortBy === 'min_toner' ? `, currently ${sortOrder === 'asc' ? 'lowest' : 'highest'} first` : ''}. Click to sort ${sortBy === 'min_toner' && sortOrder === 'asc' ? 'highest' : 'lowest'} first`} onClick={toggleSupplySort}>Supplies{sortBy === 'min_toner' && <ChevronDown size={12} aria-hidden="true" />}</button></th><th>Last seen</th></tr></thead><tbody>{printers.map(printer => {
         const printerSupplies = (printer.current_observation.supplies ?? []).filter(item => item.kind === 'toner' || item.kind === 'ink');
         const stateTone = toneFor(printer);
         const systemState = systemStatus(printer);
