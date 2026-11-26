@@ -483,6 +483,7 @@ def save_result(
                 existing["serial_number"] = result.serial_number
     existing["source"] = result.source
     existing["communication_status"] = "reachable"
+    existing.pop("last_error", None)
     existing["observed_sections"] = sorted(
         set(existing.get("observed_sections", [])) | set(result.observed_sections)
     )

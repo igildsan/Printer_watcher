@@ -17,6 +17,7 @@ from app.services.monitoring import (
     _reconcile_alerts,
     _record_readings_and_candidates,
     cleanup_old_history,
+    save_result,
     utcnow,
 )
 
@@ -64,6 +65,32 @@ def test_retention_prunes_old_runs_and_readings_but_keeps_recent_data(db_session
     assert cleanup_old_history(db_session) == (1, 1)
     assert len(db_session.scalars(select(PollRun)).all()) == 1
     assert len(db_session.scalars(select(SupplyReading)).all()) == 1
+
+
+def test_successful_poll_clears_previous_error_and_reaches_printer(db_session):
+    printer = Printer(
+        name="Recovered printer",
+        address="192.168.1.230",
+        consecutive_failures=1,
+        current_observation={
+            "last_error": "Previous SNMP and web collection failure",
+            "communication_status": "degraded",
+        },
+    )
+    db_session.add(printer)
+    db_session.flush()
+
+    result = monitoring.Collected(
+        "km_bizhub_758_web",
+        operational_status="ready",
+        components={"printer": "ready"},
+        observed_sections=["identity", "status", "alerts"],
+    )
+    save_result(db_session, printer, result, utcnow())
+
+    assert "last_error" not in printer.current_observation
+    assert printer.current_observation["communication_status"] == "reachable"
+    assert printer.consecutive_failures == 0
 
 
 @pytest.mark.asyncio
