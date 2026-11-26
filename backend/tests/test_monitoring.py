@@ -83,13 +83,15 @@ def test_successful_poll_clears_previous_error_and_reaches_printer(db_session):
     result = monitoring.Collected(
         "km_bizhub_758_web",
         operational_status="ready",
+        activity="sleeping",
         components={"printer": "ready"},
-        observed_sections=["identity", "status", "alerts"],
+        observed_sections=["identity", "status", "activity", "alerts"],
     )
     save_result(db_session, printer, result, utcnow())
 
     assert "last_error" not in printer.current_observation
     assert printer.current_observation["communication_status"] == "reachable"
+    assert printer.current_observation["activity"] == "sleeping"
     assert printer.consecutive_failures == 0
 
 
@@ -182,6 +184,71 @@ async def test_automatic_collection_supplements_unknown_snmp_toner(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_automatic_collection_uses_web_activity_when_snmp_is_idle(monkeypatch):
+    calls = []
+
+    async def snmp(_address, _community):
+        return monitoring.Collected(
+            "snmp_v2c",
+            operational_status="ready",
+            activity="idle",
+            supplies=[{"kind": "toner", "percent": 80}],
+            observed_sections=["status", "activity", "supplies"],
+        )
+
+    async def web(_address, adapter):
+        calls.append(adapter)
+        return monitoring.Collected(
+            "hp_p2055_web",
+            operational_status="ready",
+            activity="sleeping",
+            observed_sections=["status", "activity"],
+        )
+
+    monkeypatch.setattr(monitoring, "collect_snmp", snmp)
+    monkeypatch.setattr(monitoring, "collect_web", web)
+    printer = Printer(
+        name="HP activity fixture",
+        address="192.168.1.226",
+        model="HP LaserJet P2055dn",
+        collection_mode="auto",
+    )
+
+    result = await monitoring.collect_printer(printer)
+
+    assert calls == ["hp_p2055"]
+    assert result.activity == "sleeping"
+
+
+@pytest.mark.asyncio
+async def test_automatic_collection_skips_unavailable_web_activity_adapter(monkeypatch):
+    async def snmp(_address, _community):
+        return monitoring.Collected(
+            "snmp_v2c",
+            operational_status="ready",
+            supplies=[{"kind": "toner", "percent": 80}],
+            observed_sections=["status", "activity", "supplies"],
+        )
+
+    async def web(*_args):
+        raise AssertionError("unsupported printer must not trigger a web poll")
+
+    monkeypatch.setattr(monitoring, "collect_snmp", snmp)
+    monkeypatch.setattr(monitoring, "collect_web", web)
+    printer = Printer(
+        name="Unsupported activity fixture",
+        address="192.168.1.227",
+        model="Generic SNMP printer",
+        collection_mode="auto",
+    )
+
+    result = await monitoring.collect_printer(printer)
+
+    assert result.activity is None
+    assert result.source == "snmp_v2c"
+
+
+@pytest.mark.asyncio
 async def test_automatic_collection_keeps_mib_warnings_and_adds_web_errors(monkeypatch):
     async def snmp(_address, _community):
         return monitoring.Collected(
@@ -230,6 +297,98 @@ async def test_automatic_collection_keeps_mib_warnings_and_adds_web_errors(monke
         "Paper tray low",
         "Paper tray is empty",
     }
+
+
+@pytest.mark.asyncio
+async def test_automatic_collection_uses_web_ready_status_but_keeps_snmp_warnings(
+    monkeypatch,
+):
+    async def snmp(_address, _community):
+        return monitoring.Collected(
+            "snmp_v2c",
+            operational_status="warning",
+            components={"printer": "warning"},
+            alerts=[
+                {
+                    "key": "snmp:tray",
+                    "severity": "warning",
+                    "message": "No Paper Tray3",
+                },
+                {
+                    "key": "snmp:sleep",
+                    "severity": "warning",
+                    "message": "Sleep",
+                },
+            ],
+            observed_sections=["identity", "status", "alerts"],
+        )
+
+    async def web(_address, _adapter):
+        return monitoring.Collected(
+            "km_bizhub_758_web",
+            operational_status="ready",
+            components={"printer": "ready"},
+            observed_sections=["identity", "status", "alerts"],
+        )
+
+    monkeypatch.setattr(monitoring, "collect_snmp", snmp)
+    monkeypatch.setattr(monitoring, "collect_web", web)
+    printer = Printer(
+        name="Bizhub status fixture",
+        address="192.168.1.226",
+        collection_mode="auto",
+        web_adapter="km_758",
+    )
+
+    result = await monitoring.collect_printer(printer)
+
+    assert result.operational_status == "ready"
+    assert result.components["printer"] == "ready"
+    assert {item["message"] for item in result.alerts} == {
+        "No Paper Tray3",
+        "Sleep",
+    }
+
+
+@pytest.mark.asyncio
+async def test_automatic_collection_keeps_snmp_errors_over_web_ready(monkeypatch):
+    async def snmp(_address, _community):
+        return monitoring.Collected(
+            "snmp_v2c",
+            operational_status="error",
+            components={"printer": "error"},
+            alerts=[
+                {
+                    "key": "snmp:fuser",
+                    "severity": "error",
+                    "message": "Fuser failure",
+                }
+            ],
+            observed_sections=["identity", "status", "alerts"],
+        )
+
+    async def web(_address, _adapter):
+        return monitoring.Collected(
+            "km_bizhub_758_web",
+            operational_status="ready",
+            components={"printer": "ready"},
+            observed_sections=["identity", "status", "alerts"],
+        )
+
+    monkeypatch.setattr(monitoring, "collect_snmp", snmp)
+    monkeypatch.setattr(monitoring, "collect_web", web)
+    printer = Printer(
+        name="Bizhub error fixture",
+        address="192.168.1.227",
+        collection_mode="auto",
+        web_adapter="km_758",
+    )
+
+    result = await monitoring.collect_printer(printer)
+
+    assert result.operational_status == "error"
+    assert result.components["printer"] == "error"
+    assert result.alerts[0]["message"] == "Fuser failure"
 
 
 def test_low_toner_alert_has_recovery_hysteresis(db_session):

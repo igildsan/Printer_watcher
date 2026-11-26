@@ -1,7 +1,8 @@
 import csv
+import ipaddress
 import io
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -71,6 +72,120 @@ def _page(query: list, page: int, page_size: int, total: int) -> dict:
     return {"items": query, "total": total, "page": page, "page_size": page_size}
 
 
+def _timestamp(value) -> float | None:
+    if not value:
+        return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _system_status_label(row: dict) -> str:
+    observation = row.get("current_observation") or {}
+    if row.get("stale"):
+        return "stale"
+    if observation.get("communication_status") == "unreachable":
+        state = "unreachable"
+    else:
+        components = observation.get("components") or {}
+        state = (
+            components.get("system")
+            or components.get("printer")
+            or observation.get("operational_status")
+            or "unknown"
+        )
+    labels = {
+        "ready": "ready",
+        "sleeping": "sleeping",
+        "printing": "printing",
+        "warning": "warning",
+        "error": "error",
+        "critical": "critical",
+        "unknown": "waiting for data",
+        "unreachable": "offline",
+    }
+    state = str(state).casefold()
+    return labels.get(state, state)
+
+
+def _activity_from_observation(observation: dict) -> str | None:
+    supported = {"idle", "printing", "sleeping", "warming_up"}
+    activity = observation.get("activity")
+    if activity in supported:
+        return activity
+    components = observation.get("components") or {}
+    for state in (components.get("printer"), observation.get("operational_status")):
+        if state in supported:
+            return state
+    return None
+
+
+def _sort_value(row: dict, sort_by: str):
+    if sort_by == "name":
+        return str(row.get("name") or "").casefold()
+    if sort_by == "address":
+        try:
+            return int(ipaddress.IPv4Address(row.get("address", "")))
+        except ipaddress.AddressValueError:
+            return None
+    if sort_by == "model":
+        return str(row.get("model") or "").casefold()
+    if sort_by == "status":
+        return str(row.get("status") or "").casefold()
+    if sort_by == "system_status":
+        return _system_status_label(row)
+    if sort_by == "activity":
+        labels = {
+            "idle": "idle",
+            "printing": "printing",
+            "sleeping": "sleeping",
+            "warming_up": "warming up",
+        }
+        activity = row.get("activity")
+        return labels.get(activity) if activity else None
+    if sort_by == "current_issue":
+        observation = row.get("current_observation") or {}
+        last_error = observation.get("last_error")
+        if last_error:
+            return (3, str(last_error).casefold())
+        active_count = row.get("active_alert_count", 0)
+        if active_count:
+            return (2, active_count)
+        if row.get("low_toner"):
+            return (1, row.get("min_toner") if row.get("min_toner") is not None else 0)
+        return (0, "")
+    if sort_by == "min_toner":
+        return row.get("min_toner")
+    if sort_by == "last_seen":
+        observation = row.get("current_observation") or {}
+        return _timestamp(observation.get("last_success_at"))
+    if sort_by == "last_poll_at":
+        return _timestamp(row.get("last_poll_at"))
+    return None
+
+
+def _sort_printer_rows(rows: list[dict], sort_by: str, reverse: bool) -> None:
+    # Establish a consistent name and ID order first; the stable field sort then
+    # leaves ties in that order in both directions.
+    rows.sort(
+        key=lambda row: (
+            str(row.get("name") or "").casefold(),
+            str(row.get("id") or ""),
+        )
+    )
+    populated = []
+    missing = []
+    for row in rows:
+        value = _sort_value(row, sort_by)
+        (missing if value is None else populated).append((row, value))
+    populated.sort(key=lambda item: item[1], reverse=reverse)
+    rows[:] = [row for row, _value in populated] + [row for row, _value in missing]
+
+
 @router.get("/printers")
 def list_printers(
     search: str = "",
@@ -130,6 +245,12 @@ def list_printers(
             "low_toner": low,
             "status": status_value,
             "stale": stale,
+            "activity": (
+                _activity_from_observation(observation)
+                if not stale
+                and observation.get("communication_status") != "unreachable"
+                else None
+            ),
             "min_toner": min(
                 (
                     item["percent"]
@@ -156,7 +277,11 @@ def list_printers(
         "address",
         "model",
         "status",
+        "system_status",
+        "activity",
+        "current_issue",
         "min_toner",
+        "last_seen",
         "last_poll_at",
     }:
         raise HTTPException(
@@ -172,22 +297,7 @@ def list_printers(
                 "message": "sort_order must be asc or desc",
             },
         )
-    if sort_by == "min_toner":
-        rows.sort(
-            key=lambda row: (
-                row["min_toner"] is None,
-                (row["min_toner"] or 0) * (-1 if reverse else 1),
-                str(row["name"] or "").casefold(),
-            )
-        )
-    else:
-        rows.sort(
-            key=lambda row: (
-                row.get(sort_by) is None,
-                str(row.get(sort_by) or "").casefold(),
-            ),
-            reverse=reverse,
-        )
+    _sort_printer_rows(rows, sort_by, reverse)
     total = len(rows)
     return _page(
         rows[(page - 1) * page_size : page * page_size], page, page_size, total

@@ -66,7 +66,14 @@ async def collect_printer(
             and isinstance(supply.get("percent"), int)
             for supply in result.supplies
         )
-        if has_numeric_toner and result.operational_status not in ("warning", "error"):
+        needs_web_activity = (
+            result.activity in (None, "idle") and _adapter(printer) is not None
+        )
+        needs_web_supplies = not has_numeric_toner or result.operational_status in (
+            "warning",
+            "error",
+        )
+        if not needs_web_activity and not needs_web_supplies:
             return result
         try:
             web_result = await collect_web(printer.address, _adapter(printer))
@@ -98,6 +105,16 @@ def _status_rank(value: str | None) -> int:
     }.get(value or "unknown", 0)
 
 
+def _merge_status(primary: str | None, supplementary: str | None) -> str:
+    severe_statuses = {"error", "unreachable"}
+    healthy_statuses = {"ready", "sleeping", "printing"}
+    if primary in severe_statuses or supplementary in severe_statuses:
+        return max((primary, supplementary), key=_status_rank) or "unknown"
+    if primary == "warning" and supplementary in healthy_statuses:
+        return supplementary
+    return max((primary, supplementary), key=_status_rank) or "unknown"
+
+
 def _severity_rank(value: str | None) -> int:
     return {"info": 0, "warning": 1, "error": 2, "critical": 3}.get(value or "info", 0)
 
@@ -105,8 +122,7 @@ def _severity_rank(value: str | None) -> int:
 def _merge_collections(primary: Collected, supplementary: Collected) -> Collected:
     components = dict(primary.components)
     for name, state in supplementary.components.items():
-        if _status_rank(state) > _status_rank(components.get(name)):
-            components[name] = state
+        components[name] = _merge_status(components.get(name), state)
 
     supplies = [dict(supply) for supply in primary.supplies]
     for supply in supplementary.supplies:
@@ -155,15 +171,18 @@ def _merge_collections(primary: Collected, supplementary: Collected) -> Collecte
         not model or "jetdirect" in model.casefold() or "ethernet" in model.casefold()
     ):
         model = supplementary.model
-    operational_status = max(
-        (primary.operational_status, supplementary.operational_status),
-        key=_status_rank,
+    operational_status = _merge_status(
+        primary.operational_status, supplementary.operational_status
     )
+    activity = primary.activity
+    if activity in (None, "idle") and supplementary.activity:
+        activity = supplementary.activity
     return Collected(
         source=f"{primary.source}+{supplementary.source}",
         model=model,
         serial_number=primary.serial_number or supplementary.serial_number,
         operational_status=operational_status,
+        activity=activity,
         components=components,
         supplies=supplies,
         alerts=list(alerts_by_key.values()),
@@ -476,6 +495,8 @@ def save_result(
         elif section == "status":
             existing["components"] = result.components
             existing["operational_status"] = result.operational_status
+        elif section == "activity":
+            existing["activity"] = result.activity
         elif section == "identity":
             if result.model:
                 printer.model = result.model

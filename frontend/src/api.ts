@@ -33,6 +33,7 @@ export type Printer = {
   active_alert_count?: number;
   low_toner?: boolean;
   status?: string;
+  activity?: 'idle' | 'printing' | 'sleeping' | 'warming_up' | null;
   min_toner?: number | null;
   stale?: boolean;
 };
@@ -104,6 +105,4 @@ export const api = {
   getSettings: () => request<Settings>('/api/settings'),
   saveSettings: (input: Record<string, unknown>) => request<Settings>('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
   testNotification: () => request<{ status: string }>('/api/notifications/test', { method: 'POST' }),
-  previewImport: (file: File) => { const form = new FormData(); form.append('file', file); return request<{ items: { row: number; values: Record<string, string>; errors: string[]; status: string }[]; ready_count: number; invalid_count: number; duplicate_count: number }>('/api/import/preview', { method: 'POST', body: form }); },
-  commitImport: (file: File) => { const form = new FormData(); form.append('file', file); return request<{ created: Printer[]; skipped_duplicates: number }>('/api/import/commit', { method: 'POST', body: form }); },
 };

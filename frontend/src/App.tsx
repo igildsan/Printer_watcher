@@ -1,10 +1,46 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Check, ChevronDown, Clock3, Download, ExternalLink, Filter, LoaderCircle, Plus, Printer as PrinterIcon, RefreshCw, Search, Settings2, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, Clock3, ExternalLink, Filter, LoaderCircle, Plus, Printer as PrinterIcon, RefreshCw, Search, Settings2, X } from 'lucide-react';
 import { api, type Candidate, type Printer, type Supply } from './api';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { NativeSelect } from '@/components/ui/native-select';
+import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
-type Tab = 'status' | 'supplies' | 'replacements' | 'history';
-type Dialog = 'add' | 'import' | 'settings' | 'edit' | null;
+type Tab = 'status' | 'supplies' | 'replacements' | 'history' | 'edit';
+type Dialog = 'add' | 'settings' | null;
+type SortKey = 'name' | 'address' | 'model' | 'system_status' | 'activity' | 'current_issue' | 'min_toner' | 'last_seen';
+
+const SORT_KEY_ALIASES: Record<string, SortKey> = {
+  name: 'name',
+  address: 'address',
+  model: 'model',
+  system_status: 'system_status',
+  activity: 'activity',
+  current_issue: 'current_issue',
+  min_toner: 'min_toner',
+  last_seen: 'last_seen',
+  status: 'system_status',
+  last_poll_at: 'last_seen',
+};
+
+function sortKeyFromUrl(value: string | null): SortKey | null {
+  return value ? SORT_KEY_ALIASES[value] ?? null : null;
+}
 
 const emptyForm = { name: '', address: '', location: '', model: '', collection_mode: 'auto', web_adapter: '', community: '' };
 const SUPPLY_COLOR_RULES = [
@@ -43,6 +79,10 @@ function systemStatusLabel(state: string) {
   return ({ ready: 'Ready', sleeping: 'Sleeping', printing: 'Printing', warning: 'Warning', error: 'Error', critical: 'Critical', unknown: 'Waiting for data', unreachable: 'Offline' } as Record<string, string>)[state] ?? state;
 }
 
+function activityLabel(activity?: string | null) {
+  return ({ idle: 'Idle', printing: 'Printing', sleeping: 'Sleeping', warming_up: 'Warming up' } as Record<string, string>)[activity ?? ''] ?? '—';
+}
+
 function systemStatusTone(state: string, stale: boolean) {
   if (state === 'unreachable' || state === 'error' || state === 'critical') return 'danger';
   if (stale || state === 'warning') return 'warning';
@@ -77,27 +117,58 @@ function Meter({ supply, threshold }: { supply: Supply; threshold: number }) {
   </div>;
 }
 
+function SortableTableHead({
+  label,
+  column,
+  activeColumn,
+  order,
+  onSort,
+}: {
+  label: string;
+  column: SortKey;
+  activeColumn: SortKey;
+  order: 'asc' | 'desc';
+  onSort: (column: SortKey) => void;
+}) {
+  const active = activeColumn === column;
+  const direction = active && order === 'asc' ? 'desc' : 'asc';
+  const directionLabel = direction === 'asc' ? 'ascending' : 'descending';
+
+  return <TableHead aria-sort={active ? order === 'asc' ? 'ascending' : 'descending' : undefined}>
+    <Button
+      variant="ghost"
+      size="sm"
+      className={`sort-heading${active ? ` active ${order}` : ''}`}
+      aria-label={`Sort by ${label}${active ? `, currently ${order === 'asc' ? 'ascending' : 'descending'}` : ''}. Click to sort ${directionLabel}.`}
+      onClick={() => onSort(column)}
+    >
+      {label}{active && <ChevronDown size={12} aria-hidden="true" />}
+    </Button>
+  </TableHead>;
+}
+
 function App() {
   const queryClient = useQueryClient();
   const params = new URLSearchParams(window.location.search);
-  const initialSortBy = params.get('sort') ?? 'name';
+  const requestedSort = sortKeyFromUrl(params.get('sort'));
+  const initialSortBy = requestedSort ?? 'name';
   const [search, setSearch] = useState(params.get('q') ?? '');
   const [attention, setAttention] = useState(params.get('attention') === '1');
   const [selectedId, setSelectedId] = useState(params.get('printer') ?? '');
-  const [sortBy, setSortBy] = useState(initialSortBy);
+  const [sortBy, setSortBy] = useState<SortKey>(initialSortBy);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>(
-    initialSortBy === 'min_toner' && params.get('sort_order') === 'desc' ? 'desc' : 'asc',
+    requestedSort && params.get('sort_order')?.toLowerCase() === 'desc' ? 'desc' : 'asc',
   );
   const [dialog, setDialog] = useState<Dialog>(null);
   const [detailTab, setDetailTab] = useState<Tab>('status');
   const [form, setForm] = useState(emptyForm);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [upload, setUpload] = useState<File | null>(null);
-  const [preview, setPreview] = useState<Awaited<ReturnType<typeof api.previewImport>> | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const dialogTriggerRef = useRef<HTMLElement | null>(null);
 
   const queryString = useMemo(() => new URLSearchParams({ search, attention_needed: String(attention), sort_by: sortBy, sort_order: sortOrder }).toString(), [search, attention, sortBy, sortOrder]);
-  const printersQuery = useQuery({ queryKey: ['printers', queryString], queryFn: () => api.listPrinters(new URLSearchParams(queryString)), refetchInterval: 5000 });
+  const printersQuery = useQuery({ queryKey: ['printers', queryString], queryFn: () => api.listPrinters(new URLSearchParams(queryString)), placeholderData: previousData => previousData, refetchInterval: 5000 });
   const printers = printersQuery.data?.items ?? [];
   const selected = printers.find(item => item.id === selectedId);
   const detailQuery = useQuery({ queryKey: ['printer', selected?.id], queryFn: () => api.getPrinter(selected!.id), enabled: Boolean(selected?.id), refetchInterval: 5000 });
@@ -109,27 +180,38 @@ function App() {
     api.refresh(selected?.id).then(() => queryClient.invalidateQueries({ queryKey: ['printers'] })).catch(reason => setError(reason.message));
   }
 
-  const addMutation = useMutation({ mutationFn: api.addPrinter, onSuccess: printer => { setDialog(null); setForm(emptyForm); setSelectedId(printer.id); setMessage('Printer added. First poll started.'); queryClient.invalidateQueries({ queryKey: ['printers'] }); }, onError: reason => setError(reason.message) });
-  const updateMutation = useMutation({ mutationFn: ({ id, input }: { id: string; input: Record<string, unknown> }) => api.updatePrinter(id, input), onSuccess: () => { setDialog(null); queryClient.invalidateQueries({ queryKey: ['printers'] }); setMessage('Printer updated'); }, onError: reason => setError(reason.message) });
-  const archiveMutation = useMutation({ mutationFn: api.archivePrinter, onSuccess: () => { setSelectedId(''); queryClient.invalidateQueries({ queryKey: ['printers'] }); setMessage('Printer archived'); }, onError: reason => setError(reason.message) });
+  const addMutation = useMutation({ mutationFn: api.addPrinter, onSuccess: printer => { setDialog(null); setForm(emptyForm); setSelectedId(printer.id); setDetailTab('status'); setMessage('Printer added. First poll started.'); queryClient.invalidateQueries({ queryKey: ['printers'] }); }, onError: reason => setError(reason.message) });
+  const updateMutation = useMutation({ mutationFn: ({ id, input }: { id: string; input: Record<string, unknown> }) => api.updatePrinter(id, input), onSuccess: () => { setDetailTab('status'); setError(''); queryClient.invalidateQueries({ queryKey: ['printers'] }); setMessage('Printer updated'); }, onError: reason => setError(reason.message) });
   const candidateMutation = useMutation({ mutationFn: async ({ candidate, confirm }: { candidate: Candidate; confirm: boolean }) => { if (confirm) await api.confirmCandidate(candidate.id); else await api.dismissCandidate(candidate.id); }, onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['printer', selected?.id] }); queryClient.invalidateQueries({ queryKey: ['replacements', selected?.id] }); queryClient.invalidateQueries({ queryKey: ['printers'] }); }, onError: reason => setError(reason.message) });
-  const importMutation = useMutation({ mutationFn: api.commitImport, onSuccess: result => { setDialog(null); setPreview(null); setUpload(null); queryClient.invalidateQueries({ queryKey: ['printers'] }); setMessage(`Imported ${result.created.length} printers`); }, onError: reason => setError(reason.message) });
 
   function selectPrinter(printer: Printer) {
     const nextSelectedId = selectedId === printer.id ? '' : printer.id;
     setSelectedId(nextSelectedId);
+    if (detailTab === 'edit') setDetailTab('status');
     const next = new URLSearchParams(window.location.search);
     if (nextSelectedId) next.set('printer', nextSelectedId);
     else next.delete('printer');
     window.history.replaceState({}, '', `${window.location.pathname}?${next}`);
   }
 
-  function openAdd() { setError(''); setForm(emptyForm); setDialog('add'); }
-  function openEdit() {
+  function openAdd(event: React.MouseEvent<HTMLButtonElement>) {
+    dialogTriggerRef.current = event.currentTarget;
+    setError('');
+    setForm(emptyForm);
+    setDialog('add');
+  }
+  function beginEdit() {
     if (!selected) return;
     setError('');
     setForm({ name: selected.name, address: selected.address, location: selected.location ?? '', model: selected.model ?? '', collection_mode: selected.collection_mode, web_adapter: selected.web_adapter ?? '', community: '' });
-    setDialog('edit');
+    setDetailTab('edit');
+  }
+
+  function submitEdit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selected) return;
+    const input = { ...form, web_adapter: form.web_adapter || null, community: form.community || undefined };
+    updateMutation.mutate({ id: selected.id, input });
   }
 
   const lowTonerThreshold = settingsQuery.data?.low_toner_threshold ?? 20;
@@ -141,28 +223,27 @@ function App() {
   const activeAlerts = detail?.alerts.filter(alert => !alert.resolved_at) ?? [];
   const candidates = detail?.replacement_candidates ?? [];
 
-  function chooseSort(value: string) {
-    if (value === 'min_toner_asc' || value === 'min_toner_desc') {
-      setSortBy('min_toner');
-      setSortOrder(value === 'min_toner_desc' ? 'desc' : 'asc');
-      return;
-    }
-    setSortBy(value);
-    setSortOrder('asc');
-  }
-
-  function toggleSupplySort() {
-    const nextOrder = sortBy === 'min_toner' && sortOrder === 'asc' ? 'desc' : 'asc';
-    setSortBy('min_toner');
+  function updateSort(column: SortKey) {
+    const nextOrder = sortBy === column && sortOrder === 'asc' ? 'desc' : 'asc';
+    setSortBy(column);
     setSortOrder(nextOrder);
+    const next = new URLSearchParams(window.location.search);
+    if (column === 'name' && nextOrder === 'asc') {
+      next.delete('sort');
+      next.delete('sort_order');
+    } else {
+      next.set('sort', column);
+      next.set('sort_order', nextOrder);
+    }
+    const query = next.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`);
   }
 
   function updateForm(key: keyof typeof emptyForm, value: string) { setForm(previous => ({ ...previous, [key]: value })); }
 
-  async function handlePreview() {
-    if (!upload) return;
-    try { setError(''); setPreview(await api.previewImport(upload)); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not read CSV'); }
+  function closeDialog() {
+    setError('');
+    setDialog(null);
   }
 
   async function saveSettings(event: React.FormEvent<HTMLFormElement>) {
@@ -197,12 +278,13 @@ function App() {
 
   function renderSelectedDetails() {
     if (!selected) return null;
-    return <section id={`printer-details-${selected.id}`} className="detail-panel" aria-label={`${selected.name} details`}>
-      <div className="detail-heading"><div><span className="eyebrow">SELECTED PRINTER</span><h2>{selected.name}<span className="detail-address">{selected.address}</span></h2></div><div className="detail-actions"><a className="button quiet" href={`http://${selected.address}`} target="_blank" rel="noreferrer"><ExternalLink size={14} /> Open device</a><button className="button quiet" onClick={openEdit}>Edit</button><button className="button quiet danger-text" onClick={() => { if (window.confirm(`Archive ${selected.name}? Its history will be kept.`)) archiveMutation.mutate(selected.id); }}>Archive</button></div></div>
-      <div className="detail-meta"><span>{selected.model || 'Model not detected'}</span><span className="meta-dot" /><span>Source: {selected.current_observation.source?.replaceAll('_', ' ') ?? 'Waiting for first collection'}</span><span className="meta-dot" /><span>Last successful poll: {formatTime(selected.current_observation.last_success_at)}</span></div>
-      <div className="detail-tabs" role="tablist" aria-label="Printer details">{(['status', 'supplies', 'replacements', 'history'] as Tab[]).map(tab => <button key={tab} role="tab" aria-selected={detailTab === tab} className={detailTab === tab ? 'active' : ''} onClick={() => setDetailTab(tab)}>{tab === 'status' ? 'Status' : tab === 'supplies' ? 'Toner & supplies' : tab === 'replacements' ? 'Replacement history' : 'Alert history'}{tab === 'replacements' && candidates.length > 0 && <span className="tab-count">{candidates.length}</span>}{tab === 'history' && (detail?.alerts.length ?? 0) > 0 && <span className="tab-count">{detail?.alerts.length}</span>}</button>)}</div>
-      <div className="detail-content" role="tabpanel">
-        {detailQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={17} />Loading printer details…</div> : detailTab === 'status' ? (
+    return <Card id={`printer-details-${selected.id}`} className="detail-panel p-0 gap-0" role="region" aria-label={`${selected.name} details`}>
+      <Tabs className="detail-tabs gap-0" value={detailTab} onValueChange={value => { if (value === 'edit') beginEdit(); else setDetailTab(value as Tab); }}>
+        <div className="detail-tabbar">
+          <TabsList aria-label="Printer details">{(['status', 'supplies', 'replacements', 'history', 'edit'] as Tab[]).map(tab => <TabsTrigger key={tab} value={tab}>{tab === 'status' ? 'Status' : tab === 'supplies' ? 'Toner & supplies' : tab === 'replacements' ? 'Replacement history' : tab === 'history' ? 'Alert history' : 'Edit'}{tab === 'replacements' && candidates.length > 0 && <Badge variant="secondary" className="tab-count">{candidates.length}</Badge>}{tab === 'history' && (detail?.alerts.length ?? 0) > 0 && <Badge variant="secondary" className="tab-count">{detail?.alerts.length}</Badge>}</TabsTrigger>)}</TabsList>
+        </div>
+      <TabsContent value={detailTab} className="detail-content">
+        {detailTab === 'edit' ? <PrinterEditForm form={form} onChange={updateForm} onSubmit={submitEdit} onCancel={() => { setError(''); setDetailTab('status'); }} error={error} isSaving={updateMutation.isPending} /> : detailQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={17} />Loading printer details…</div> : detailTab === 'status' ? (
           <div className="status-layout">
             <div className="status-list">
               <div className="status-row"><span className={`status-icon ${toneFor(selected)}`}><i /></span><span className="status-label">Overall</span><strong>{statusLabel(selected)}</strong></div>
@@ -213,23 +295,46 @@ function App() {
               {activeAlerts.length > 0 ? <div className="active-alerts">{activeAlerts.map(alert => <div className={`active-alert ${['critical', 'error', 'warning'].includes(alert.severity.toLowerCase()) ? alert.severity.toLowerCase() : 'info'}`} key={alert.id}><AlertTriangle size={16} aria-hidden="true" /><span className="active-alert-copy"><strong>{alert.severity}</strong><span>{alert.message}</span></span></div>)}</div> : <p className="empty-copy">No active errors, warnings, or critical alerts.</p>}
             </aside>
           </div>
-        ) : detailTab === 'supplies' ? <div className="supplies-layout"><div><div className="subsection-heading"><h3>Toner & ink</h3><span>{tonerSupplies.length} supplies</span></div>{tonerSupplies.length ? tonerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />) : <p className="empty-copy">No toner readings yet. Numeric levels remain unknown until a printer reports them.</p>}</div><div className="other-supplies">{wasteContainerSupplies.length > 0 && <div className="waste-capacity"><div className="subsection-heading"><h3>Waste container capacity</h3><span>{wasteContainerSupplies.length} supplies</span></div><p className="empty-copy">Percentage shows remaining space; 0% means full.</p>{wasteContainerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />)}</div>}<div className="subsection-heading"><h3>Other components</h3><span>{otherSupplies.length}</span></div>{otherSupplies.length ? otherSupplies.map(item => <div className="component-supply" key={item.key}><span>{item.name}</span><span className="component-state">{typeof item.percent === 'number' ? `${item.percent}%` : item.state ?? 'Status reported'}</span></div>) : <p className="empty-copy">No other monitored components.</p>}</div></div> : detailTab === 'replacements' ? <div className="replacement-layout"><div className="subsection-heading"><div><h3>Replacement history</h3><p>Confirm suggestions before they become part of the record.</p></div><button className="button secondary small" onClick={() => setMessage('Select a toner supply to record a replacement below.')}><Plus size={14} /> Record replacement</button></div>{candidates.length > 0 && <div className="candidate-list"><h4>Suggested replacements</h4>{candidates.map(candidate => <CandidateRow key={candidate.id} candidate={candidate} onConfirm={() => candidateMutation.mutate({ candidate, confirm: true })} onDismiss={() => candidateMutation.mutate({ candidate, confirm: false })} />)}</div>}<ReplacementForm supplies={tonerSupplies} onSubmit={saveManualReplacement} />{replacementsQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={16} />Loading history…</div> : replacementsQuery.data?.items.length ? <div className="history-list">{replacementsQuery.data.items.map(item => <div className="history-row" key={item.id}><span className="history-check"><Check size={14} /></span><span><strong>{item.supply_name}</strong><small>{item.note || 'Replacement confirmed'}</small></span><time>{formatTime(item.replaced_at)}</time></div>)}</div> : <div className="history-empty">No confirmed replacements recorded yet.</div>}</div> : <div className="alert-history-list" aria-label="Alert history">{detail?.alerts.length ? detail.alerts.map(alert => { const resolved = Boolean(alert.resolved_at); const tone = alertTone(alert.severity); return <article className={`alert-history-entry ${tone}`} key={alert.id}><span className="alert-history-icon"><AlertTriangle size={15} aria-hidden="true" /></span><div className="alert-history-content"><div className="alert-history-title"><span className={`alert-history-severity ${tone}`}>{alert.severity}</span><strong>{alert.message}</strong></div><div className="alert-history-meta"><span className={`alert-history-state ${resolved ? 'resolved' : 'active'}`}>{resolved ? 'Resolved' : 'Active'}</span><time dateTime={alert.opened_at}>Opened {formatTime(alert.opened_at)}</time><time dateTime={alert.last_seen_at}>Last seen {formatTime(alert.last_seen_at)}</time>{alert.resolved_at && <time dateTime={alert.resolved_at}>Resolved {formatTime(alert.resolved_at)}</time>}</div></div></article>; }) : <p className="alert-history-empty">No alert history has been recorded for this printer yet.</p>}</div>}
-      </div>
-    </section>;
+        ) : detailTab === 'supplies' ? <div className="supplies-layout"><div><div className="subsection-heading"><h3>Toner & ink</h3><span>{tonerSupplies.length} supplies</span></div>{tonerSupplies.length ? tonerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />) : <p className="empty-copy">No toner readings yet. Numeric levels remain unknown until a printer reports them.</p>}</div><div className="other-supplies">{wasteContainerSupplies.length > 0 && <div className="waste-capacity"><div className="subsection-heading"><h3>Waste container capacity</h3><span>{wasteContainerSupplies.length} supplies</span></div><p className="empty-copy">Percentage shows remaining space; 0% means full.</p>{wasteContainerSupplies.map(item => <Meter key={item.key} supply={item} threshold={lowTonerThreshold} />)}</div>}<div className="subsection-heading"><h3>Other components</h3><span>{otherSupplies.length}</span></div>{otherSupplies.length ? otherSupplies.map(item => <div className="component-supply" key={item.key}><span>{item.name}</span><span className="component-state">{typeof item.percent === 'number' ? `${item.percent}%` : item.state ?? 'Status reported'}</span></div>) : <p className="empty-copy">No other monitored components.</p>}</div></div> : detailTab === 'replacements' ? <div className="replacement-layout"><div className="subsection-heading"><div><h3>Replacement history</h3><p>Confirm suggestions before they become part of the record.</p></div><Button variant="outline" size="sm" onClick={() => setMessage('Select a toner supply to record a replacement below.')}><Plus size={14} /> Record replacement</Button></div>{candidates.length > 0 && <div className="candidate-list"><h4>Suggested replacements</h4>{candidates.map(candidate => <CandidateRow key={candidate.id} candidate={candidate} onConfirm={() => candidateMutation.mutate({ candidate, confirm: true })} onDismiss={() => candidateMutation.mutate({ candidate, confirm: false })} />)}</div>}<ReplacementForm supplies={tonerSupplies} onSubmit={saveManualReplacement} />{replacementsQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={16} />Loading history…</div> : replacementsQuery.data?.items.length ? <div className="history-list">{replacementsQuery.data.items.map(item => <div className="history-row" key={item.id}><span className="history-check"><Check size={14} /></span><span><strong>{item.supply_name}</strong><small>{item.note || 'Replacement confirmed'}</small></span><time>{formatTime(item.replaced_at)}</time></div>)}</div> : <div className="history-empty">No confirmed replacements recorded yet.</div>}</div> : <div className="alert-history-list" aria-label="Alert history">{detail?.alerts.length ? detail.alerts.map(alert => { const resolved = Boolean(alert.resolved_at); const tone = alertTone(alert.severity); return <article className={`alert-history-entry ${tone}`} key={alert.id}><span className="alert-history-icon"><AlertTriangle size={15} aria-hidden="true" /></span><div className="alert-history-content"><div className="alert-history-title"><span className={`alert-history-severity ${tone}`}>{alert.severity}</span><strong>{alert.message}</strong></div><div className="alert-history-meta"><span className={`alert-history-state ${resolved ? 'resolved' : 'active'}`}>{resolved ? 'Resolved' : 'Active'}</span><time dateTime={alert.opened_at}>Opened {formatTime(alert.opened_at)}</time><time dateTime={alert.last_seen_at}>Last seen {formatTime(alert.last_seen_at)}</time>{alert.resolved_at && <time dateTime={alert.resolved_at}>Resolved {formatTime(alert.resolved_at)}</time>}</div></div></article>; }) : <p className="alert-history-empty">No alert history has been recorded for this printer yet.</p>}</div>}
+      </TabsContent>
+      </Tabs>
+    </Card>;
   }
 
   return <main className="app-shell">
     <header className="topbar">
       <a className="brand" href="/" aria-label="Printer Watcher home"><span className="brand-mark"><PrinterIcon size={19} /></span><h1 className="brand-title">Printer <span className="brand-light">Watcher</span></h1></a>
-      <div className="topbar-meta"><span className="live-indicator"><i /> Local monitor</span><span className="top-separator" /><span className="updated-label"><Clock3 size={14} /> Updated {formatTime(printers.reduce<string | null>((latest, item) => !latest || (item.last_poll_at && item.last_poll_at > latest) ? item.last_poll_at ?? latest : latest, null))}</span><div className="header-actions"><button className="button secondary" aria-label="Refresh printers" onClick={refresh}><RefreshCw size={15} /><span className="header-action-label">Refresh</span></button><button className="button primary" aria-label="Add printer" onClick={openAdd}><Plus size={16} /><span className="header-action-label">Add printer</span></button></div><button className="icon-button" aria-label="Settings" onClick={() => { setError(''); setDialog('settings'); }}><Settings2 size={18} /></button></div>
+      <div className="topbar-meta">
+        <span className="live-indicator"><i /> Local monitor</span>
+        <span className="top-separator" />
+        <span className="updated-label"><Clock3 size={14} /> Updated {formatTime(printers.reduce<string | null>((latest, item) => !latest || (item.last_poll_at && item.last_poll_at > latest) ? item.last_poll_at ?? latest : latest, null))}</span>
+        <Button variant="ghost" size="icon" className="settings-button" aria-label="Settings" onClick={event => { dialogTriggerRef.current = event.currentTarget; setError(''); setDialog('settings'); }}><Settings2 size={18} /></Button>
+      </div>
     </header>
 
-    {(message || error || printersQuery.isError) && <div className={`notice ${error || printersQuery.isError ? 'notice-error' : 'notice-success'}`} role="status"><span>{error || (printersQuery.isError ? 'Could not load printers. Check the local server.' : message)}</span><button aria-label="Dismiss message" onClick={() => { setMessage(''); setError(''); }}><X size={15} /></button></div>}
+    {(message || error || printersQuery.isError) && <Alert className={`notice ${error || printersQuery.isError ? 'notice-error' : 'notice-success'}`} variant={error || printersQuery.isError ? 'destructive' : 'default'} role={error || printersQuery.isError ? 'alert' : 'status'}><AlertDescription>{error || (printersQuery.isError ? 'Could not load printers. Check the local server.' : message)}</AlertDescription><Button variant="ghost" size="icon-sm" aria-label="Dismiss message" onClick={() => { setMessage(''); setError(''); }}><X size={15} /></Button></Alert>}
 
-    <section className="fleet-panel">
-      <div className="panel-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search printers" placeholder="Search by name, model, or address" value={search} onChange={event => setSearch(event.target.value)} /></div><button className={`filter-button ${attention ? 'active' : ''}`} onClick={() => setAttention(value => !value)} aria-pressed={attention}><Filter size={15} /> Needs attention{attention && <Check size={14} />}</button><div className="toolbar-spacer" /><label className="sort-control"><span>Sort</span><select aria-label="Sort printers" value={sortBy === 'min_toner' ? `min_toner_${sortOrder}` : sortBy} onChange={event => chooseSort(event.target.value)}><option value="name">Name</option><option value="status">Status</option><option value="address">Address</option><option value="min_toner_asc">Supplies: lowest first</option><option value="min_toner_desc">Supplies: highest first</option></select><ChevronDown size={13} /></label><label className="import-button"><Download size={15} /> Import CSV<input type="file" accept=".csv,text/csv" aria-label="Import printer CSV" onChange={event => { setUpload(event.target.files?.[0] ?? null); setPreview(null); setDialog('import'); }} /></label></div>
+    <Card className="fleet-panel p-0 gap-0" role="region" aria-label="Printer fleet">
+      <div className="panel-toolbar">
+        <div className="search-box"><Search size={16} /><Input ref={searchInputRef} aria-label="Search printers" placeholder="Search by name, model, or address" value={search} onChange={event => setSearch(event.target.value)} /></div>
+        <Button variant="outline" size="sm" className={attention ? 'filter-button active' : 'filter-button'} onClick={() => setAttention(value => !value)} aria-pressed={attention}><Filter size={15} /> Needs attention{attention && <Check size={14} />}</Button>
+        <div className="toolbar-spacer" />
+        <div className="toolbar-actions">
+          <Button variant="outline" size="sm" aria-label="Refresh printers" onClick={refresh}><RefreshCw size={15} /><span className="toolbar-action-label">Refresh</span></Button>
+          <Button size="sm" aria-label="Add printer" onClick={openAdd}><Plus size={16} /><span className="toolbar-action-label">Add printer</span></Button>
+        </div>
+      </div>
 
-      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address or import your fleet from a CSV file.'}</p>{!search && !attention && <button className="button primary" onClick={openAdd}><Plus size={16} /> Add your first printer</button>}</div> : <div className="table-scroll"><table className="printer-table"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><thead><tr><th>Printer</th><th>Address</th><th>Model</th><th>System status</th><th>Current issue</th><th aria-sort={sortBy === 'min_toner' ? sortOrder === 'asc' ? 'ascending' : 'descending' : 'none'}><button type="button" className={`sort-heading ${sortBy === 'min_toner' ? `active ${sortOrder}` : ''}`} aria-label={`Sort by supplies${sortBy === 'min_toner' ? `, currently ${sortOrder === 'asc' ? 'lowest' : 'highest'} first` : ''}. Click to sort ${sortBy === 'min_toner' && sortOrder === 'asc' ? 'highest' : 'lowest'} first`} onClick={toggleSupplySort}>Supplies{sortBy === 'min_toner' && <ChevronDown size={12} aria-hidden="true" />}</button></th><th>Last seen</th></tr></thead><tbody>{printers.map(printer => {
+      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address to start monitoring your fleet.'}</p>{!search && !attention && <Button onClick={openAdd}><Plus size={16} /> Add your first printer</Button>}</div> : <Table className="printer-table" containerClassName="table-scroll"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="activity-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><TableHeader><TableRow>
+        <SortableTableHead label="Printer" column="name" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="Address" column="address" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="Model" column="model" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="System status" column="system_status" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="Activity" column="activity" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="Current issue" column="current_issue" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="Supplies" column="min_toner" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <SortableTableHead label="Last seen" column="last_seen" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+      </TableRow></TableHeader><TableBody>{printers.map(printer => {
         const printerSupplies = (printer.current_observation.supplies ?? []).filter(item => item.kind === 'toner' || item.kind === 'ink');
         const stateTone = toneFor(printer);
         const systemState = systemStatus(printer);
@@ -242,7 +347,8 @@ function App() {
           <td><div className="printer-name-cell"><span className={`printer-glyph ${stateTone}`}><PrinterIcon size={16} /></span><span><strong>{printer.name}</strong>{printer.location && <small>{printer.location}</small>}</span></div></td>
           <td><a className="address-link" href={`http://${printer.address}`} target="_blank" rel="noreferrer" onClick={event => event.stopPropagation()}>{printer.address}<ExternalLink size={12} /></a></td>
           <td className="model-cell" title={printer.model || 'Model not detected'}>{printer.model || 'Model not detected'}</td>
-          <td><span className={`state-pill ${systemTone}`}><i />{printer.stale ? 'Stale' : systemStatusLabel(systemState)}</span></td>
+          <td><Badge variant={systemTone === 'danger' ? 'destructive' : systemTone === 'warning' ? 'secondary' : 'outline'} className={`state-pill ${systemTone}`}><i />{printer.stale ? 'Stale' : systemStatusLabel(systemState)}</Badge></td>
+          <td><span className={`activity-value ${printer.activity ?? 'unknown'}`}>{activityLabel(printer.activity)}</span></td>
           <td className={issue === '—' ? 'muted-cell' : stateTone === 'danger' ? 'issue-danger' : stateTone === 'warning' ? 'issue-warning' : 'muted-cell'}>{issue}</td>
           <td className="supplies-cell"><div className="mini-supplies" role="group" aria-label="Supply levels">{printerSupplies.length ? printerSupplies.map(supply => {
             const percent = typeof supply.percent === 'number' ? Math.min(100, Math.max(0, supply.percent)) : null;
@@ -258,37 +364,128 @@ function App() {
           }) : <span className="muted-cell">Unknown</span>}</div></td>
           <td className="last-seen">{formatTime(printer.current_observation.last_success_at)}</td>
         </tr>
-        {isSelected && <tr className="expanded-detail-row"><td colSpan={7}>{renderSelectedDetails()}</td></tr>}
+        {isSelected && <tr className="expanded-detail-row"><td colSpan={8}>{renderSelectedDetails()}</td></tr>}
         </Fragment>;
-      })}</tbody></table></div>}
-    </section>
+        })}</TableBody></Table>}
+    </Card>
 
     <footer className="footer"><span><span className="footer-dot" /> Data stored locally</span><span>Refresh interval 60 seconds</span></footer>
 
-    {dialog && <div className="dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setDialog(null); }}><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div className="dialog-heading"><div><span className="eyebrow">{dialog === 'settings' ? 'PREFERENCES' : dialog === 'import' ? 'FLEET IMPORT' : dialog === 'edit' ? 'DEVICE SETTINGS' : 'NEW DEVICE'}</span><h2 id="dialog-title">{dialog === 'settings' ? 'Monitor settings' : dialog === 'import' ? 'Import printers' : dialog === 'edit' ? 'Edit printer' : 'Add printer'}</h2></div><button className="icon-button" aria-label="Close dialog" onClick={() => setDialog(null)}><X size={18} /></button></div>
-      {error && <div className="form-error" role="alert">{error}</div>}
-      {(dialog === 'add' || dialog === 'edit') && <form className="form-stack" onSubmit={event => { event.preventDefault(); const input = { ...form, web_adapter: form.web_adapter || null, community: form.community || undefined }; if (dialog === 'add') addMutation.mutate(input); else if (selected) updateMutation.mutate({ id: selected.id, input }); }}>
-        <label>Display name<input required maxLength={120} value={form.name} onChange={event => updateForm('name', event.target.value)} placeholder="e.g. Office copier" /></label><label>Printer IP address<input required inputMode="decimal" value={form.address} onChange={event => updateForm('address', event.target.value)} placeholder="192.168.1.25" /></label><div className="form-grid"><label>Location<input value={form.location} onChange={event => updateForm('location', event.target.value)} placeholder="Optional" /></label><label>Model<input value={form.model} onChange={event => updateForm('model', event.target.value)} placeholder="Detected automatically" /></label></div><div className="form-grid"><label>Collection mode<select value={form.collection_mode} onChange={event => updateForm('collection_mode', event.target.value)}><option value="auto">Automatic (SNMP, then web)</option><option value="snmp_only">SNMP only</option><option value="web_only">Web status only</option></select></label><label>Web adapter<select value={form.web_adapter} onChange={event => updateForm('web_adapter', event.target.value)}><option value="">Detect automatically</option><option value="hp_p2055">HP LaserJet P2055</option><option value="km_4422">Konica Minolta bizhub 4422</option><option value="km_758">Konica Minolta bizhub 758</option><option value="ricoh_im_c4510">Ricoh IM C4510</option></select></label></div><label>SNMP community<input type="password" autoComplete="new-password" value={form.community} onChange={event => updateForm('community', event.target.value)} placeholder={dialog === 'edit' ? 'Leave blank to keep current' : 'Optional; defaults to public'} /></label><p className="form-hint">Only IPv4 addresses in configured printer networks are accepted. Community strings are encrypted before storage.</p><div className="dialog-actions"><button type="button" className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button type="submit" className="button primary" disabled={addMutation.isPending || updateMutation.isPending}>{(addMutation.isPending || updateMutation.isPending) && <LoaderCircle className="spin" size={15} />}{dialog === 'edit' ? 'Save changes' : 'Add printer'}</button></div>
-      </form>}
-      {dialog === 'import' && <div className="form-stack"><p>CSV must include <code>name,address</code>. Optional columns: <code>location,collection_mode,web_adapter</code>.</p>{upload && <div className="file-chip"><Download size={15} />{upload.name}<span>{(upload.size / 1024).toFixed(1)} KB</span></div>}<div className="dialog-actions spread"><a className="text-link" href="/example-printers.csv" download>Download CSV example</a>{upload && <button className="button secondary" onClick={handlePreview}>Preview rows</button>}</div>{preview && <div className="import-preview"><strong>{preview.ready_count} ready</strong><span>{preview.duplicate_count} duplicates skipped</span><span>{preview.invalid_count} invalid</span><div className="preview-rows">{preview.items.map(item => <div className={`preview-row ${item.status}`} key={item.row}><span>Row {item.row}: {item.values.name || 'Unnamed'} · {item.values.address}</span><small>{item.errors.join('; ') || 'Ready to import'}</small></div>)}</div></div>}<div className="dialog-actions"><button className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button className="button primary" disabled={!preview?.ready_count || importMutation.isPending} onClick={() => upload && importMutation.mutate(upload)}>{importMutation.isPending ? 'Importing…' : `Import ${preview?.ready_count ?? 0} printers`}</button></div></div>}
-      {dialog === 'settings' && settingsQuery.isPending && <p className="form-hint">Loading monitor settings…</p>}
-      {dialog === 'settings' && settingsQuery.isError && !settingsQuery.data && <div className="form-error" role="alert">Could not load monitor settings. <button type="button" className="text-button" onClick={() => settingsQuery.refetch()}>Retry</button></div>}
-      {dialog === 'settings' && settingsQuery.data && <form className="form-stack" onSubmit={saveSettings}><label>Poll interval, seconds<input name="poll_interval_seconds" type="number" min="30" max="3600" defaultValue={settingsQuery.data?.poll_interval_seconds ?? 60} /></label><label>Low toner warning threshold, percent<input name="low_toner_threshold" type="number" min="1" max="50" defaultValue={settingsQuery.data?.low_toner_threshold ?? 20} /></label><label>Discord webhook URL<input name="discord_webhook" type="password" autoComplete="new-password" placeholder={settingsQuery.data?.discord_configured ? 'Saved securely; enter a new URL to replace' : 'https://discord.com/api/webhooks/…'} /></label>{settingsQuery.data?.discord_configured && <label className="checkbox-label"><input name="clear_discord_webhook" type="checkbox" /> Clear saved webhook</label>}<fieldset className="notification-options"><legend>Discord notifications</legend><label className="checkbox-label"><input name="discord_supply_low" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.supply_low ?? true} /> Toner or ink at 5% or lower</label><label className="checkbox-label"><input name="discord_supply_empty" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.supply_empty ?? true} /> Toner or ink is empty</label><label className="checkbox-label"><input name="discord_system_failure" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.system_failure ?? true} /> Printer system failure or unreachable</label><label className="checkbox-label"><input name="discord_paper_stop" type="checkbox" defaultChecked={settingsQuery.data?.discord_notifications.paper_stop ?? true} /> Paper jam or confirmed paper stop</label></fieldset><p className="form-hint">Empty trays and low paper do not alert; paper jams and confirmed paper stops do. Supplies above 5% are ignored. The test message ignores these preferences. Your webhook is write-only and encrypted at rest.</p><div className="dialog-actions spread"><button type="button" className="button secondary" onClick={() => api.testNotification().then(() => setMessage('Discord test message queued')).catch(reason => setError(reason.message))}>Send test message</button><span /><button type="button" className="button secondary" onClick={() => setDialog(null)}>Cancel</button><button type="submit" className="button primary" disabled={!settingsQuery.data}>Save settings</button></div></form>}
-    </section></div>}
+    <Dialog open={Boolean(dialog)} onOpenChange={open => { if (!open) closeDialog(); }}>
+      <DialogContent className="dialog sm:max-w-[510px] gap-0" showCloseButton={false} onOpenAutoFocus={event => { const initialFocus = (event.currentTarget as HTMLElement).querySelector<HTMLElement>('[data-dialog-autofocus]'); if (initialFocus) { event.preventDefault(); initialFocus.focus(); } }} onCloseAutoFocus={event => { event.preventDefault(); if (dialogTriggerRef.current?.isConnected) dialogTriggerRef.current.focus(); else searchInputRef.current?.focus(); }}>
+        <DialogHeader className="dialog-heading"><div><span className="eyebrow">{dialog === 'settings' ? 'PREFERENCES' : 'NEW DEVICE'}</span><DialogTitle>{dialog === 'settings' ? 'Monitor settings' : 'Add printer'}</DialogTitle><DialogDescription className="sr-only">{dialog === 'settings' ? 'Configure polling and notifications.' : 'Add a printer to the local monitor.'}</DialogDescription></div><DialogClose asChild><Button variant="ghost" size="icon" aria-label="Close dialog"><X size={18} /></Button></DialogClose></DialogHeader>
+        {error && <div className="form-error" role="alert">{error}</div>}
+        {dialog === 'add' && <form className="form-stack" onSubmit={event => { event.preventDefault(); const input = { ...form, web_adapter: form.web_adapter || null, community: form.community || undefined }; addMutation.mutate(input); }}>
+          <Label>Display name<Input data-dialog-autofocus required maxLength={120} value={form.name} onChange={event => updateForm('name', event.target.value)} placeholder="e.g. Office copier" /></Label>
+          <Label>Printer IP address<Input required inputMode="decimal" value={form.address} onChange={event => updateForm('address', event.target.value)} placeholder="192.168.1.25" /></Label>
+          <div className="form-grid"><Label>Location<Input value={form.location} onChange={event => updateForm('location', event.target.value)} placeholder="Optional" /></Label><Label>Model<Input value={form.model} onChange={event => updateForm('model', event.target.value)} placeholder="Detected automatically" /></Label></div>
+          <div className="form-grid"><Label>Collection mode<NativeSelect className="w-full" value={form.collection_mode} onChange={event => updateForm('collection_mode', event.target.value)}><option value="auto">Automatic (SNMP, then web)</option><option value="snmp_only">SNMP only</option><option value="web_only">Web status only</option></NativeSelect></Label><Label>Web adapter<NativeSelect className="w-full" value={form.web_adapter} onChange={event => updateForm('web_adapter', event.target.value)}><option value="">Detect automatically</option><option value="hp_p2055">HP LaserJet P2055</option><option value="km_4422">Konica Minolta bizhub 4422</option><option value="km_758">Konica Minolta bizhub 758</option><option value="ricoh_im_c4510">Ricoh IM C4510</option></NativeSelect></Label></div>
+          <Label>SNMP community<Input type="password" autoComplete="new-password" value={form.community} onChange={event => updateForm('community', event.target.value)} placeholder="Optional; defaults to public" /></Label>
+          <p className="form-hint">Only IPv4 addresses in configured printer networks are accepted. Community strings are encrypted before storage.</p>
+          <div className="dialog-actions"><Button type="button" variant="outline" onClick={closeDialog}>Cancel</Button><Button type="submit" disabled={addMutation.isPending}>{addMutation.isPending && <LoaderCircle className="spin" size={15} />}Add printer</Button></div>
+        </form>}
+        {dialog === 'settings' && settingsQuery.isPending && <p className="form-hint">Loading monitor settings…</p>}
+        {dialog === 'settings' && settingsQuery.isError && !settingsQuery.data && <div className="form-error" role="alert">Could not load monitor settings. <Button type="button" variant="link" size="sm" onClick={() => settingsQuery.refetch()}>Retry</Button></div>}
+        {dialog === 'settings' && settingsQuery.data && <form className="form-stack" onSubmit={saveSettings}>
+          <Label>Poll interval, seconds<Input data-dialog-autofocus name="poll_interval_seconds" type="number" min="30" max="3600" defaultValue={settingsQuery.data.poll_interval_seconds ?? 60} /></Label>
+          <Label>Low toner warning threshold, percent<Input name="low_toner_threshold" type="number" min="1" max="50" defaultValue={settingsQuery.data.low_toner_threshold ?? 20} /></Label>
+          <Label>Discord webhook URL<Input name="discord_webhook" type="password" autoComplete="new-password" placeholder={settingsQuery.data.discord_configured ? 'Saved securely; enter a new URL to replace' : 'https://discord.com/api/webhooks/…'} /></Label>
+          {settingsQuery.data.discord_configured && <div className="checkbox-option"><Checkbox id="clear-discord-webhook" name="clear_discord_webhook" value="on" aria-label="Clear saved webhook" /><Label htmlFor="clear-discord-webhook">Clear saved webhook</Label></div>}
+          <fieldset className="notification-options"><legend>Discord notifications</legend>
+            <div className="checkbox-option"><Checkbox id="discord-supply-low" name="discord_supply_low" value="on" defaultChecked={settingsQuery.data.discord_notifications.supply_low ?? true} aria-label="Toner or ink at 5% or lower" /><Label htmlFor="discord-supply-low">Toner or ink at 5% or lower</Label></div>
+            <div className="checkbox-option"><Checkbox id="discord-supply-empty" name="discord_supply_empty" value="on" defaultChecked={settingsQuery.data.discord_notifications.supply_empty ?? true} aria-label="Toner or ink is empty" /><Label htmlFor="discord-supply-empty">Toner or ink is empty</Label></div>
+            <div className="checkbox-option"><Checkbox id="discord-system-failure" name="discord_system_failure" value="on" defaultChecked={settingsQuery.data.discord_notifications.system_failure ?? true} aria-label="Printer system failure or unreachable" /><Label htmlFor="discord-system-failure">Printer system failure or unreachable</Label></div>
+            <div className="checkbox-option"><Checkbox id="discord-paper-stop" name="discord_paper_stop" value="on" defaultChecked={settingsQuery.data.discord_notifications.paper_stop ?? true} aria-label="Paper jam or confirmed paper stop" /><Label htmlFor="discord-paper-stop">Paper jam or confirmed paper stop</Label></div>
+          </fieldset>
+          <p className="form-hint">Empty trays and low paper do not alert; paper jams and confirmed paper stops do. Supplies above 5% are ignored. The test message ignores these preferences. Your webhook is write-only and encrypted at rest.</p>
+          <div className="dialog-actions spread"><Button type="button" variant="outline" onClick={() => api.testNotification().then(() => setMessage('Discord test message queued')).catch(reason => setError(reason.message))}>Send test message</Button><span /><Button type="button" variant="outline" onClick={closeDialog}>Cancel</Button><Button type="submit" disabled={!settingsQuery.data}>Save settings</Button></div>
+        </form>}
+      </DialogContent>
+    </Dialog>
+
   </main>;
+}
+
+function PrinterEditForm({
+  form,
+  onChange,
+  onSubmit,
+  onCancel,
+  error,
+  isSaving,
+}: {
+  form: typeof emptyForm;
+  onChange: (key: keyof typeof emptyForm, value: string) => void;
+  onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
+  onCancel: () => void;
+  error: string;
+  isSaving: boolean;
+}) {
+  return <form className="detail-edit-form" onSubmit={onSubmit}>
+    {error && <div className="form-error" role="alert">{error}</div>}
+    <div className="detail-edit-grid">
+      <fieldset className="form-stack">
+        <legend>Printer details</legend>
+        <Label>Display name
+          <Input required maxLength={120} value={form.name} onChange={event => onChange('name', event.target.value)} />
+        </Label>
+        <Label>Location
+          <Input value={form.location} onChange={event => onChange('location', event.target.value)} placeholder="Optional" />
+        </Label>
+        <Label>Model
+          <Input value={form.model} onChange={event => onChange('model', event.target.value)} placeholder="Detected automatically" />
+        </Label>
+      </fieldset>
+      <fieldset className="form-stack">
+        <legend>Connection settings</legend>
+        <Label>Printer IP address
+          <Input required inputMode="decimal" aria-describedby="edit-address-hint" value={form.address} onChange={event => onChange('address', event.target.value)} />
+        </Label>
+        <p id="edit-address-hint" className="edit-field-hint">Use an IPv4 address in a configured printer network.</p>
+        <div className="form-grid">
+          <Label>Collection mode
+            <NativeSelect value={form.collection_mode} onChange={event => onChange('collection_mode', event.target.value)}>
+              <option value="auto">Automatic (SNMP, then web)</option>
+              <option value="snmp_only">SNMP only</option>
+              <option value="web_only">Web status only</option>
+            </NativeSelect>
+          </Label>
+          <Label>Web adapter
+            <NativeSelect value={form.web_adapter} onChange={event => onChange('web_adapter', event.target.value)}>
+              <option value="">Detect automatically</option>
+              <option value="hp_p2055">HP LaserJet P2055</option>
+              <option value="km_4422">Konica Minolta bizhub 4422</option>
+              <option value="km_758">Konica Minolta bizhub 758</option>
+              <option value="ricoh_im_c4510">Ricoh IM C4510</option>
+            </NativeSelect>
+          </Label>
+        </div>
+        <Label>SNMP community
+          <Input type="password" autoComplete="new-password" aria-describedby="edit-community-hint" value={form.community} onChange={event => onChange('community', event.target.value)} />
+        </Label>
+        <p id="edit-community-hint" className="edit-field-hint">Leave blank to keep the current value.</p>
+      </fieldset>
+    </div>
+    <div className="detail-edit-actions">
+      <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>
+      <Button type="submit" disabled={isSaving}>
+        {isSaving && <LoaderCircle className="spin" size={15} />}
+        Save changes
+      </Button>
+    </div>
+  </form>;
 }
 
 function CandidateRow({ candidate, onConfirm, onDismiss }: { candidate: Candidate; onConfirm: () => void; onDismiss: () => void }) {
   const evidence = candidate.evidence;
   const reason = evidence.current_serial && evidence.previous_serial ? 'Cartridge identifier changed' : `Toner rose from ${evidence.previous_percent ?? 'unknown'}% to ${evidence.current_percent ?? 'unknown'}%`;
-  return <div className="candidate-row"><span className="candidate-mark"><AlertTriangle size={15} /></span><span className="candidate-copy"><strong>{String(evidence.supply_name ?? 'Supply replacement')}</strong><small>{reason} · {formatTime(candidate.created_at)}</small></span><button className="text-button" onClick={onDismiss}>Dismiss</button><button className="button primary small" onClick={onConfirm}><Check size={14} /> Confirm</button></div>;
+  return <div className="candidate-row"><span className="candidate-mark"><AlertTriangle size={15} /></span><span className="candidate-copy"><strong>{String(evidence.supply_name ?? 'Supply replacement')}</strong><small>{reason} · {formatTime(candidate.created_at)}</small></span><Button variant="ghost" size="sm" onClick={onDismiss}>Dismiss</Button><Button size="sm" onClick={onConfirm}><Check size={14} /> Confirm</Button></div>;
 }
 
 function ReplacementForm({ supplies, onSubmit }: { supplies: Supply[]; onSubmit: (event: React.FormEvent<HTMLFormElement>) => void }) {
   const [manualSupply, setManualSupply] = useState('');
   const selectedSupply = supplies.find(item => item.key === manualSupply);
-  return <form className="manual-replacement" onSubmit={event => { onSubmit(event); setManualSupply(''); }}><label>Supply<select required name="supply_key" value={manualSupply} onChange={event => setManualSupply(event.target.value)}><option value="">Choose a toner supply</option>{supplies.map(item => <option key={item.key} value={item.key}>{item.name}</option>)}<option value="__manual">Enter supply manually</option></select></label>{manualSupply === '__manual' ? <><label>Supply key<input required name="manual_supply_key" placeholder="toner:black" /></label><label>Name<input required name="supply_name" maxLength={255} placeholder="Black toner" /></label></> : <input type="hidden" name="supply_name" value={selectedSupply?.name ?? ''} />}<label>Note<input name="note" maxLength={500} placeholder="Optional details" /></label><button className="button secondary small" type="submit" disabled={!selectedSupply && manualSupply !== '__manual'}><Plus size={14} /> Record</button></form>;
+  return <form className="manual-replacement" onSubmit={event => { onSubmit(event); setManualSupply(''); }}><Label>Supply<NativeSelect className="w-full" required name="supply_key" value={manualSupply} onChange={event => setManualSupply(event.target.value)}><option value="">Choose a toner supply</option>{supplies.map(item => <option key={item.key} value={item.key}>{item.name}</option>)}<option value="__manual">Enter supply manually</option></NativeSelect></Label>{manualSupply === '__manual' ? <><Label>Supply key<Input required name="manual_supply_key" placeholder="toner:black" /></Label><Label>Name<Input required name="supply_name" maxLength={255} placeholder="Black toner" /></Label></> : <input type="hidden" name="supply_name" value={selectedSupply?.name ?? ''} />}<Label>Note<Input name="note" maxLength={500} placeholder="Optional details" /></Label><Button variant="outline" size="sm" type="submit" disabled={!selectedSupply && manualSupply !== '__manual'}><Plus size={14} /> Record</Button></form>;
 }
 
 export default App;

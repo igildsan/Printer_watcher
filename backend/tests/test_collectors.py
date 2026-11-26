@@ -5,8 +5,9 @@ import pytest
 
 from app.collectors.network import normalize_address
 from app.config import get_settings
-from app.collectors.snmp import _classify_supply
+from app.collectors.snmp import _activity_from_status, _classify_supply
 from app.collectors.web import (
+    _classify_activity,
     _classify_status,
     _alerts_from_text,
     collect_bizhub_4422,
@@ -77,6 +78,61 @@ def test_status_parser_does_not_treat_sleep_as_fault():
     assert _classify_status("Energy Saver Mode") == "sleeping"
     assert _classify_status("Paper exhausted") == "error"
     assert _classify_status("Advarsel menu") == "unknown"
+
+
+def test_activity_sources_map_only_explicit_activity_states():
+    assert _activity_from_status("3") == "idle"
+    assert _activity_from_status("idle(3)") == "idle"
+    assert _activity_from_status("4") == "printing"
+    assert _activity_from_status("printing(4)") == "printing"
+    assert _activity_from_status("5") == "warming_up"
+    assert _activity_from_status("warmup(5)") == "warming_up"
+    assert _activity_from_status("2") is None
+    assert _activity_from_status("99") is None
+    assert _classify_activity("Printer is printing") == "printing"
+    assert _classify_activity("Energy saver mode") == "sleeping"
+    assert _classify_activity("Warming up") == "warming_up"
+    assert _classify_activity("Idle") == "idle"
+    assert _classify_activity("Ready") is None
+
+
+def test_activity_prefers_explicit_web_sleep_over_snmp_idle():
+    from app.collectors.web import Collected
+    from app.services.monitoring import _merge_collections
+
+    merged = _merge_collections(
+        Collected("snmp_v2c", activity="idle"),
+        Collected("hp_p2055_web", activity="sleeping"),
+    )
+    assert merged.activity == "sleeping"
+
+    printing = _merge_collections(
+        Collected("snmp_v2c", activity="printing"),
+        Collected("hp_p2055_web", activity="sleeping"),
+    )
+    assert printing.activity == "printing"
+
+
+@pytest.mark.asyncio
+async def test_snmp_activity_walk_failure_is_optional():
+    from app.collectors.snmp import _walk_activity
+
+    async def broken_walk(*_args, **_kwargs):
+        raise TimeoutError("activity table unavailable")
+        yield
+
+    assert (
+        await _walk_activity(
+            None,
+            None,
+            None,
+            None,
+            broken_walk,
+            lambda value: value,
+            lambda value: value,
+        )
+        is None
+    )
 
 
 def test_supply_names_distinguish_waste_and_staple_from_toner():

@@ -120,6 +120,183 @@ def test_printer_list_sorts_by_lowest_numeric_supply_and_keeps_unknown_last(
     ]
 
 
+def test_printer_list_sorts_by_each_visible_column_and_keeps_missing_values_last(
+    client, db_session
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import AlertEpisode, Printer
+
+    now = datetime.now(timezone.utc)
+    fixtures = [
+        {
+            "name": "Zulu",
+            "address": "192.168.12.100",
+            "model": "Z model",
+            "status": "ready",
+            "last_seen": now - timedelta(minutes=2),
+            "issue": None,
+            "supply": 80,
+            "alerts": 0,
+        },
+        {
+            "name": "alpha",
+            "address": "192.168.12.2",
+            "model": "a model",
+            "status": "warning",
+            "last_seen": now - timedelta(minutes=1),
+            "issue": None,
+            "supply": 5,
+            "alerts": 0,
+        },
+        {
+            "name": "Bravo",
+            "address": "192.168.12.10",
+            "model": "A model",
+            "status": "unreachable",
+            "last_seen": None,
+            "issue": None,
+            "supply": 60,
+            "alerts": 2,
+        },
+        {
+            "name": "Charlie",
+            "address": "192.168.12.9",
+            "model": "b model",
+            "status": "sleeping",
+            "last_seen": now - timedelta(minutes=8),
+            "issue": "Paper jam",
+            "supply": 50,
+            "alerts": 0,
+        },
+    ]
+
+    for index, fixture in enumerate(fixtures):
+        response = client.post(
+            "/api/printers",
+            json={
+                "name": fixture["name"],
+                "address": fixture["address"],
+                "model": fixture["model"],
+            },
+        )
+        assert response.status_code == 201
+        printer = db_session.get(Printer, response.json()["id"])
+        printer.current_observation = {
+            "communication_status": fixture["status"],
+            "operational_status": fixture["status"],
+            "components": {"system": fixture["status"]},
+            "last_success_at": fixture["last_seen"].isoformat()
+            if fixture["last_seen"]
+            else None,
+            "last_error": fixture["issue"],
+            "supplies": [{"kind": "toner", "percent": fixture["supply"]}],
+        }
+        printer.last_poll_at = now - timedelta(minutes=10 - index)
+        for alert_index in range(fixture["alerts"]):
+            db_session.add(
+                AlertEpisode(
+                    printer_id=printer.id,
+                    alert_key=f"alert-{alert_index}",
+                    severity="warning",
+                    message="Test alert",
+                )
+            )
+    db_session.commit()
+
+    def names(sort_by: str, sort_order: str = "asc"):
+        response = client.get(
+            f"/api/printers?sort_by={sort_by}&sort_order={sort_order}"
+        )
+        assert response.status_code == 200
+        return [item["name"] for item in response.json()["items"]]
+
+    assert names("name") == ["alpha", "Bravo", "Charlie", "Zulu"]
+    assert names("name", "desc") == ["Zulu", "Charlie", "Bravo", "alpha"]
+    assert names("address") == ["alpha", "Charlie", "Bravo", "Zulu"]
+    assert names("model") == ["alpha", "Bravo", "Charlie", "Zulu"]
+    assert names("model", "desc") == ["Zulu", "Charlie", "alpha", "Bravo"]
+    assert names("system_status") == ["Bravo", "Zulu", "Charlie", "alpha"]
+    assert names("system_status", "desc") == [
+        "alpha",
+        "Charlie",
+        "Zulu",
+        "Bravo",
+    ]
+    assert names("current_issue") == ["Zulu", "alpha", "Bravo", "Charlie"]
+    assert names("current_issue", "desc") == ["Charlie", "Bravo", "alpha", "Zulu"]
+    assert names("last_seen") == ["Charlie", "Zulu", "alpha", "Bravo"]
+    assert names("last_seen", "desc") == ["alpha", "Zulu", "Charlie", "Bravo"]
+
+    # The old sort values remain accepted for existing API clients.
+    assert client.get("/api/printers?sort_by=status").status_code == 200
+    assert client.get("/api/printers?sort_by=last_poll_at").status_code == 200
+
+
+def test_printer_activity_is_sorted_and_hidden_when_unavailable(client, db_session):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import Printer
+
+    now = datetime.now(timezone.utc)
+    fixtures = [
+        ("Idle", "192.168.12.40", "idle", "ready", "reachable", now),
+        ("Printing", "192.168.12.41", "printing", "printing", "reachable", now),
+        ("Sleeping", "192.168.12.42", "sleeping", "sleeping", "reachable", now),
+        ("Warming", "192.168.12.43", "warming_up", "ready", "reachable", now),
+        ("Legacy printing", "192.168.12.44", None, "printing", "reachable", now),
+        ("Offline", "192.168.12.45", "printing", "ready", "unreachable", now),
+        (
+            "Stale",
+            "192.168.12.46",
+            "printing",
+            "ready",
+            "reachable",
+            now - timedelta(minutes=10),
+        ),
+        ("Unknown", "192.168.12.47", None, "unknown", "reachable", None),
+    ]
+    for name, address, activity, status, communication, last_seen in fixtures:
+        created = client.post("/api/printers", json={"name": name, "address": address})
+        printer = db_session.get(Printer, created.json()["id"])
+        printer.current_observation = {
+            "activity": activity,
+            "operational_status": status,
+            "communication_status": communication,
+            "last_success_at": last_seen.isoformat() if last_seen else None,
+        }
+    db_session.commit()
+
+    ascending = client.get("/api/printers?sort_by=activity&sort_order=asc").json()
+    assert [item["name"] for item in ascending["items"]] == [
+        "Idle",
+        "Legacy printing",
+        "Printing",
+        "Sleeping",
+        "Warming",
+        "Offline",
+        "Stale",
+        "Unknown",
+    ]
+    by_name = {item["name"]: item for item in ascending["items"]}
+    assert by_name["Idle"]["activity"] == "idle"
+    assert by_name["Legacy printing"]["activity"] == "printing"
+    assert by_name["Offline"]["activity"] is None
+    assert by_name["Stale"]["activity"] is None
+
+    descending = client.get("/api/printers?sort_by=activity&sort_order=desc").json()
+    assert [item["name"] for item in descending["items"]] == [
+        "Warming",
+        "Sleeping",
+        "Legacy printing",
+        "Printing",
+        "Idle",
+        "Offline",
+        "Stale",
+        "Unknown",
+    ]
+
+
 def test_csv_import_preview_and_commit(client):
     csv_content = "name,address,model\nIT,192.168.12.30,HP LaserJet P2055dn\nLibrary,192.168.12.36,Konica Minolta bizhub 4422\n"
     preview = client.post(

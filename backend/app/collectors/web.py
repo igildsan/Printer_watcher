@@ -19,6 +19,8 @@ class Collected:
     supplies: list[dict] = field(default_factory=list)
     alerts: list[dict] = field(default_factory=list)
     observed_sections: list[str] = field(default_factory=list)
+    # Kept last to preserve the positional constructor used by older adapters.
+    activity: str | None = None
 
 
 def _selector_text(document: str | bytes) -> str:
@@ -60,6 +62,19 @@ def _classify_status(text: str) -> str:
     ):
         return "ready"
     return "unknown"
+
+
+def _classify_activity(text: str) -> str | None:
+    value = text.casefold()
+    if re.search(r"\b(?:printing|print(?:ing)? in progress|udskriver)\b", value):
+        return "printing"
+    if any(word in value for word in ("sleep", "energy saver", "dvale", "energispare")):
+        return "sleeping"
+    if re.search(r"\b(?:warming up|warmup|initializing|opvarmer)\b", value):
+        return "warming_up"
+    if re.search(r"\bidle\b", value):
+        return "idle"
+    return None
 
 
 def _percent(match: re.Match[str]) -> int:
@@ -130,10 +145,11 @@ async def collect_hp(
             "hp_p2055_web",
             model_match.group(0).strip() if model_match else "HP LaserJet P2055dn",
             operational_status=status,
+            activity=_classify_activity(text),
             components={"printer": status},
             supplies=supplies,
             alerts=_alerts_from_text(text),
-            observed_sections=["identity", "status", "supplies", "alerts"],
+            observed_sections=["identity", "status", "activity", "supplies", "alerts"],
         )
     finally:
         if own_client:
@@ -206,10 +222,11 @@ async def collect_bizhub_4422(
             model="Konica Minolta bizhub 4422",
             serial_number=nodes.get("serialNumber"),
             operational_status="error" if alerts else "ready",
+            activity=_classify_activity(str(data)),
             components={"printer": "error" if alerts else "ready"},
             supplies=supplies,
             alerts=alerts,
-            observed_sections=["identity", "status", "supplies", "alerts"],
+            observed_sections=["identity", "status", "activity", "supplies", "alerts"],
         )
     finally:
         if own_client:
@@ -294,9 +311,10 @@ async def collect_bizhub_758(
             "km_bizhub_758_web",
             model=model or "Konica Minolta bizhub 758",
             operational_status="ready",
+            activity=_classify_activity(flattened),
             components={"printer": "ready"},
             supplies=supplies,
-            observed_sections=["identity", "status", "supplies"],
+            observed_sections=["identity", "status", "activity", "supplies"],
         )
     except (ET.ParseError, ValueError) as exc:
         raise ValueError(f"Could not parse bizhub 758 guest status: {exc}") from exc
@@ -351,9 +369,10 @@ async def collect_ricoh_im_c4510(
             "ricoh_im_c4510_web",
             model="Ricoh IM C4510",
             operational_status=status,
+            activity=_classify_activity(text),
             components=components or {"printer": status},
             alerts=alerts,
-            observed_sections=["identity", "status", "alerts"],
+            observed_sections=["identity", "status", "activity", "alerts"],
         )
     finally:
         if own_client:

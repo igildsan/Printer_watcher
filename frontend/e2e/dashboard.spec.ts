@@ -18,16 +18,23 @@ test.beforeEach(async ({ request }) => {
 test('adds a printer and expands its details inline in the fleet table', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Printer Watcher' })).toBeVisible();
-  await expect(page.locator('.topbar-meta .header-actions')).toContainText('RefreshAdd printer');
-  const settingsButton = page.locator('.header-actions + .icon-button');
+  const toolbarActions = page.locator('.toolbar-actions');
+  const refreshButton = toolbarActions.getByRole('button', { name: 'Refresh printers' });
+  const addButton = toolbarActions.getByRole('button', { name: 'Add printer', exact: true });
+  await expect(toolbarActions.getByRole('button', { name: 'Import CSV' })).toHaveCount(0);
+  await expect(refreshButton).toBeVisible();
+  await expect(addButton).toBeVisible();
+  await expect(page.locator('.topbar').getByRole('button')).toHaveCount(1);
+  const settingsButton = page.getByRole('button', { name: 'Settings' });
   await expect(settingsButton).toHaveAccessibleName('Settings');
   await expect(page.getByRole('region', { name: 'Fleet summary' })).toHaveCount(0);
-  const actionBounds = await page.locator('.header-actions').boundingBox();
+  const refreshBounds = await refreshButton.boundingBox();
+  const addBounds = await addButton.boundingBox();
   const settingsBounds = await settingsButton.boundingBox();
-  expect(actionBounds).not.toBeNull();
+  expect(refreshBounds).not.toBeNull();
+  expect(addBounds).not.toBeNull();
   expect(settingsBounds).not.toBeNull();
-  expect(actionBounds!.x + actionBounds!.width).toBeLessThan(settingsBounds!.x);
-  expect(Math.abs(actionBounds!.y - settingsBounds!.y)).toBeLessThan(2);
+  expect(refreshBounds!.x + refreshBounds!.width).toBeLessThan(addBounds!.x);
   await expect(page.getByText('No printers added yet')).toBeVisible();
   await expect(page.locator('.app-shell > .detail-panel')).toHaveCount(0);
   const navbarBounds = await page.locator('.topbar').boundingBox();
@@ -46,8 +53,10 @@ test('adds a printer and expands its details inline in the fleet table', async (
   await expect(row).toBeVisible();
   await expect(row).toContainText('192.168.1.200');
   await expect(row).toHaveAttribute('aria-expanded', 'true');
+  await expect(row.locator('td').nth(4)).toHaveText('—');
   const expandedRow = page.locator('.expanded-detail-row');
   await expect(expandedRow).toHaveCount(1);
+  await expect(expandedRow.locator('td')).toHaveAttribute('colspan', '8');
   const selectedDetails = expandedRow.getByRole('region', { name: 'Playwright office printer details' });
   await expect(selectedDetails).toBeVisible();
   const detailsBounds = await selectedDetails.boundingBox();
@@ -61,6 +70,92 @@ test('adds a printer and expands its details inline in the fleet table', async (
   await row.press('Enter');
   await expect(row).toHaveAttribute('aria-expanded', 'true');
   await expect(page.getByRole('region', { name: 'Playwright office printer details' })).toBeVisible();
+});
+
+test('moves focus into dialogs and navigates printer tabs with the keyboard', async ({ page }) => {
+  await page.goto('/');
+  const addButton = page.getByRole('button', { name: 'Add printer', exact: true });
+  await addButton.click();
+  const dialog = page.getByRole('dialog', { name: 'Add printer' });
+  const nameInput = page.getByLabel('Display name');
+  await expect(nameInput).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(addButton).toBeFocused();
+
+  await addButton.click();
+  await page.getByLabel('Display name').fill('Keyboard navigation fixture');
+  await page.getByLabel('Printer IP address').fill('192.168.1.201');
+  await page.getByRole('dialog').getByRole('button', { name: 'Add printer' }).click();
+
+  const details = page.getByRole('region', { name: 'Keyboard navigation fixture details' });
+  const tabList = details.getByRole('tablist');
+  const statusPanel = details.getByRole('tabpanel');
+  const tabListBounds = await tabList.boundingBox();
+  const statusPanelBounds = await statusPanel.boundingBox();
+  expect(tabListBounds).not.toBeNull();
+  expect(statusPanelBounds).not.toBeNull();
+  expect(Math.abs(statusPanelBounds!.x - tabListBounds!.x)).toBeLessThan(2);
+  expect(statusPanelBounds!.y).toBeGreaterThanOrEqual(tabListBounds!.y + tabListBounds!.height - 1);
+  await expect(statusPanel).toContainText('Overall');
+  const statusTab = details.getByRole('tab', { name: 'Status' });
+  const suppliesTab = details.getByRole('tab', { name: 'Toner & supplies' });
+  await statusTab.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(suppliesTab).toBeFocused();
+  await expect(suppliesTab).toHaveAttribute('aria-selected', 'true');
+  await expect(details.getByRole('tabpanel')).toContainText('Toner & ink');
+});
+
+test('removes duplicate detail actions and edits the printer from its detail tab', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Add printer', exact: true }).click();
+  await page.getByLabel('Display name').fill('Details navigation fixture');
+  await page.getByLabel('Printer IP address').fill('192.168.1.202');
+  await page.getByRole('dialog').getByRole('button', { name: 'Add printer' }).click();
+
+  const details = page.getByRole('region', { name: 'Details navigation fixture details' });
+  await expect(details.getByText('SELECTED PRINTER')).toHaveCount(0);
+  await expect(details.getByRole('link', { name: /Open device/ })).toHaveCount(0);
+  await expect(details.getByRole('button', { name: 'Archive' })).toHaveCount(0);
+
+  const editTab = details.getByRole('tab', { name: 'Edit' });
+  await expect(editTab).toBeVisible();
+  await editTab.click();
+  await expect(editTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('dialog', { name: 'Edit printer' })).toHaveCount(0);
+  const editForm = details.locator('form.detail-edit-form');
+  await expect(editForm.getByLabel('Display name')).toHaveValue('Details navigation fixture');
+  const printerFields = editForm.getByRole('group', { name: 'Printer details' });
+  const connectionFields = editForm.getByRole('group', { name: 'Connection settings' });
+  await expect(connectionFields.getByLabel('SNMP community')).toHaveAccessibleDescription('Leave blank to keep the current value.');
+  const tabbarBounds = await details.locator('.detail-tabbar').boundingBox();
+  const editFormBounds = await editForm.boundingBox();
+  expect(tabbarBounds).not.toBeNull();
+  expect(editFormBounds).not.toBeNull();
+  expect(editFormBounds!.y).toBeGreaterThanOrEqual(tabbarBounds!.y + tabbarBounds!.height);
+
+  for (const width of [1440, 1024, 768, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const printerBounds = (await printerFields.boundingBox())!;
+    const connectionBounds = (await connectionFields.boundingBox())!;
+    const formBounds = (await editForm.boundingBox())!;
+    expect(formBounds.x).toBeGreaterThanOrEqual(0);
+    expect(formBounds.x + formBounds.width).toBeLessThanOrEqual(width);
+    if (width === 320) {
+      expect(connectionBounds.y).toBeGreaterThanOrEqual(printerBounds.y + printerBounds.height);
+      await expect(editTab).toBeInViewport();
+    } else {
+      expect(connectionBounds.x).toBeGreaterThanOrEqual(printerBounds.x + printerBounds.width);
+    }
+  }
+
+  await editForm.getByLabel('Display name').fill('Updated navigation fixture');
+  await editForm.getByRole('button', { name: 'Save changes' }).click();
+  const updatedDetails = page.getByRole('region', { name: 'Updated navigation fixture details' });
+  await expect(updatedDetails).toBeVisible();
+  await expect(updatedDetails.getByRole('tab', { name: 'Status' })).toHaveAttribute('aria-selected', 'true');
 });
 
 test('shows active alerts and their history with severity and resolution times', async ({ page }) => {
@@ -298,13 +393,26 @@ test('uses the configured low toner threshold for supply warnings', async ({ pag
 });
 
 test('keeps the fleet usable at mobile width and supports keyboard row selection', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Printer Watcher' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Refresh printers' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Add printer' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible();
-  await expect(page.locator('body')).toHaveJSProperty('scrollWidth', await page.locator('body').evaluate(element => element.clientWidth));
+  for (const width of [320, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: width === 320 ? 640 : 844 });
+    await expect(page.getByRole('heading', { name: 'Printer Watcher' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Refresh printers' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Add printer' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible();
+    await expect(page.locator('body')).toHaveJSProperty('scrollWidth', await page.locator('body').evaluate(element => element.clientWidth));
+
+    if (width === 320) {
+      await page.getByRole('button', { name: 'Settings' }).click();
+      const settingsDialog = page.getByRole('dialog', { name: 'Monitor settings' });
+      await expect(settingsDialog).toBeVisible();
+      expect(await settingsDialog.evaluate(element => element.scrollHeight > element.clientHeight)).toBeTruthy();
+      await settingsDialog.evaluate(element => { element.scrollTop = element.scrollHeight; });
+      await expect(settingsDialog.getByRole('button', { name: 'Save settings' })).toBeInViewport();
+      await page.keyboard.press('Escape');
+      await expect(settingsDialog).toBeHidden();
+    }
+  }
 });
 
 test('saves the polling interval and low toner threshold', async ({ page, request }) => {
@@ -341,29 +449,25 @@ test('lets each Discord alert category be selected and persisted', async ({ page
   });
 });
 
-test('sorts printers by supply level from the Supplies heading and dropdown', async ({ page }) => {
+test('sorts every printer column in both directions and keeps the clicked header focused', async ({ page }) => {
   const printers = [
-    { id: 'supply-amber', name: 'Amber printer', percent: 20 },
-    { id: 'supply-blue', name: 'Blue printer', percent: null },
-    { id: 'supply-cedar', name: 'Cedar printer', percent: 100 },
-    { id: 'supply-dusk', name: 'Dusk printer', percent: 5 },
-  ].map((printer, index) => ({
+    { id: 'printer-alpha', name: 'Alpha printer', address: '192.168.1.10', model: 'Zeta', status: 'ready', stale: false, activity: 'printing', min_toner: 20, low_toner: false, active_alert_count: 0, last_error: null, last_seen: '2026-11-26T08:00:00Z' },
+    { id: 'printer-beta', name: 'Beta printer', address: '192.168.1.2', model: 'Alpha', status: 'warning', stale: false, activity: 'sleeping', min_toner: null, low_toner: true, active_alert_count: 0, last_error: null, last_seen: null },
+    { id: 'printer-gamma', name: 'Gamma printer', address: '192.168.1.100', model: 'beta', status: 'unreachable', stale: false, activity: null, min_toner: 100, low_toner: false, active_alert_count: 2, last_error: null, last_seen: '2026-11-26T10:00:00Z' },
+    { id: 'printer-delta', name: 'Delta printer', address: '192.168.1.9', model: 'alpha', status: 'sleeping', stale: false, activity: 'warming_up', min_toner: 5, low_toner: false, active_alert_count: 0, last_error: 'Paper jam', last_seen: '2026-11-26T09:00:00Z' },
+  ].map(printer => ({
     ...printer,
-    address: `192.168.1.${220 + index}`,
-    model: 'Test printer',
     collection_mode: 'web_only',
     enabled: true,
     consecutive_failures: 0,
     current_observation: {
-      operational_status: 'ready',
-      communication_status: 'reachable',
-      supplies: [{ key: 'black', name: 'Black toner', kind: 'toner', percent: printer.percent }],
+      operational_status: printer.status,
+      communication_status: printer.status === 'unreachable' ? 'unreachable' : 'reachable',
+      components: { system: printer.status },
+      last_error: printer.last_error,
+      last_success_at: printer.last_seen,
+      supplies: [{ key: 'black', name: 'Black toner', kind: 'toner', percent: printer.min_toner }],
     },
-    active_alert_count: 0,
-    low_toner: false,
-    status: 'ready',
-    min_toner: printer.percent,
-    stale: false,
   }));
   const sortRequests: { sortBy: string | null; sortOrder: string | null }[] = [];
   await page.route('**/api/printers?*', async route => {
@@ -371,12 +475,50 @@ test('sorts printers by supply level from the Supplies heading and dropdown', as
     const sortBy = url.searchParams.get('sort_by');
     const sortOrder = url.searchParams.get('sort_order');
     sortRequests.push({ sortBy, sortOrder });
-    const items = [...printers].sort((left, right) => {
-      if (sortBy !== 'min_toner') return left.name.localeCompare(right.name);
-      if (left.min_toner === null) return right.min_toner === null ? left.name.localeCompare(right.name) : 1;
-      if (right.min_toner === null) return -1;
-      return (sortOrder === 'desc' ? right.min_toner - left.min_toner : left.min_toner - right.min_toner)
-        || left.name.localeCompare(right.name);
+    const search = url.searchParams.get('search')?.trim().toLocaleLowerCase() ?? '';
+    const attentionNeeded = url.searchParams.get('attention_needed') === 'true';
+
+    const getSortValue = (printer: typeof printers[number]) => {
+      if (sortBy === 'address') return printer.address.split('.').reduce((value, part) => value * 256 + Number(part), 0);
+      if (sortBy === 'model') return printer.model.toLocaleLowerCase();
+      if (sortBy === 'activity') {
+        if (printer.stale || printer.status === 'unreachable' || !printer.activity) return null;
+        return ({ idle: 'Idle', printing: 'Printing', sleeping: 'Sleeping', warming_up: 'Warming up' } as Record<string, string>)[printer.activity] ?? null;
+      }
+      if (sortBy === 'system_status') {
+        if (printer.stale) return 'Stale';
+        if (printer.status === 'unreachable') return 'Offline';
+        return ({ ready: 'Ready', warning: 'Warning', sleeping: 'Sleeping' } as Record<string, string>)[printer.status] ?? printer.status;
+      }
+      if (sortBy === 'current_issue') {
+        if (printer.last_error) return [3, printer.last_error.toLocaleLowerCase()];
+        if (printer.active_alert_count) return [2, printer.active_alert_count];
+        if (printer.low_toner) return [1, printer.min_toner ?? 0];
+        return [0, ''];
+      }
+      if (sortBy === 'min_toner') return printer.min_toner;
+      if (sortBy === 'last_seen') return printer.last_seen ? Date.parse(printer.last_seen) : null;
+      return printer.name.toLocaleLowerCase();
+    };
+    const compareValues = (left: unknown, right: unknown) => {
+      if (Array.isArray(left) && Array.isArray(right)) {
+        return Number(left[0]) - Number(right[0]) || String(left[1]).localeCompare(String(right[1]), undefined, { sensitivity: 'base' });
+      }
+      if (typeof left === 'number' && typeof right === 'number') return left - right;
+      return String(left).localeCompare(String(right), undefined, { sensitivity: 'base' });
+    };
+    const items = printers.filter(printer => {
+      const searchableText = `${printer.name} ${printer.address} ${printer.model}`.toLocaleLowerCase();
+      return (!search || searchableText.includes(search))
+        && (!attentionNeeded || printer.low_toner || printer.active_alert_count > 0);
+    }).sort((left, right) => {
+      const leftValue = getSortValue(left);
+      const rightValue = getSortValue(right);
+      if (leftValue === null) return rightValue === null ? left.name.localeCompare(right.name) : 1;
+      if (rightValue === null) return -1;
+      const direction = sortOrder === 'desc' ? -1 : 1;
+      return direction * compareValues(leftValue, rightValue)
+        || left.name.localeCompare(right.name, undefined, { sensitivity: 'base' });
     });
     await route.fulfill({
       status: 200,
@@ -386,32 +528,78 @@ test('sorts printers by supply level from the Supplies heading and dropdown', as
   });
 
   const names = () => page.locator('.printer-table .printer-name-cell strong').allTextContents();
+  const sortColumns = [
+    { label: 'Printer', key: 'name', asc: ['Alpha printer', 'Beta printer', 'Delta printer', 'Gamma printer'], desc: ['Gamma printer', 'Delta printer', 'Beta printer', 'Alpha printer'] },
+    { label: 'Address', key: 'address', asc: ['Beta printer', 'Delta printer', 'Alpha printer', 'Gamma printer'], desc: ['Gamma printer', 'Alpha printer', 'Delta printer', 'Beta printer'] },
+    { label: 'Model', key: 'model', asc: ['Beta printer', 'Delta printer', 'Gamma printer', 'Alpha printer'], desc: ['Alpha printer', 'Gamma printer', 'Beta printer', 'Delta printer'] },
+    { label: 'System status', key: 'system_status', asc: ['Gamma printer', 'Alpha printer', 'Delta printer', 'Beta printer'], desc: ['Beta printer', 'Delta printer', 'Alpha printer', 'Gamma printer'] },
+    { label: 'Activity', key: 'activity', asc: ['Alpha printer', 'Beta printer', 'Delta printer', 'Gamma printer'], desc: ['Delta printer', 'Beta printer', 'Alpha printer', 'Gamma printer'] },
+    { label: 'Current issue', key: 'current_issue', asc: ['Alpha printer', 'Beta printer', 'Gamma printer', 'Delta printer'], desc: ['Delta printer', 'Gamma printer', 'Beta printer', 'Alpha printer'] },
+    { label: 'Supplies', key: 'min_toner', asc: ['Delta printer', 'Alpha printer', 'Gamma printer', 'Beta printer'], desc: ['Gamma printer', 'Alpha printer', 'Delta printer', 'Beta printer'] },
+    { label: 'Last seen', key: 'last_seen', asc: ['Alpha printer', 'Delta printer', 'Gamma printer', 'Beta printer'], desc: ['Gamma printer', 'Delta printer', 'Alpha printer', 'Beta printer'] },
+  ];
+
   await page.goto('/');
-  await expect.poll(names).toEqual(['Amber printer', 'Blue printer', 'Cedar printer', 'Dusk printer']);
+  await expect.poll(names).toEqual(sortColumns[0].asc);
+  await expect(page.getByLabel('Sort printers')).toHaveCount(0);
+  const printerRow = (name: string) => page.locator('.printer-table tbody tr:not(.expanded-detail-row)').filter({ hasText: name });
+  await expect(printerRow('Alpha printer').locator('td').nth(4)).toHaveText('Printing');
+  await expect(printerRow('Beta printer').locator('td').nth(4)).toHaveText('Sleeping');
+  await expect(printerRow('Delta printer').locator('td').nth(4)).toHaveText('Warming up');
+  await expect(printerRow('Gamma printer').locator('td').nth(4)).toHaveText('—');
 
-  const supplyHeading = page.getByRole('button', { name: /sort by supplies/i });
-  await supplyHeading.focus();
-  await supplyHeading.press('Enter');
-  await expect.poll(names).toEqual(['Dusk printer', 'Amber printer', 'Cedar printer', 'Blue printer']);
-  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'min_toner', sortOrder: 'asc' });
-  await expect(page.getByLabel('Sort printers')).toHaveValue('min_toner_asc');
-  await expect(page.locator('th').filter({ has: supplyHeading })).toHaveAttribute('aria-sort', 'ascending');
+  const printerHeading = page.getByRole('button', { name: /^Sort by Printer/ });
+  await printerHeading.focus();
+  await printerHeading.press('Enter');
+  await expect.poll(names).toEqual(sortColumns[0].desc);
+  await expect(printerHeading).toBeFocused();
+  await printerHeading.press('Enter');
+  await expect.poll(names).toEqual(sortColumns[0].asc);
 
-  await supplyHeading.click();
-  await expect.poll(names).toEqual(['Cedar printer', 'Amber printer', 'Dusk printer', 'Blue printer']);
-  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'min_toner', sortOrder: 'desc' });
-  await expect(page.getByLabel('Sort printers')).toHaveValue('min_toner_desc');
-  await expect(page.locator('th').filter({ has: supplyHeading })).toHaveAttribute('aria-sort', 'descending');
+  for (const column of sortColumns.slice(1)) {
+    const heading = page.getByRole('button', { name: new RegExp(`^Sort by ${column.label}`) });
+    await heading.focus();
+    await heading.click();
+    await expect.poll(names).toEqual(column.asc);
+    await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: column.key, sortOrder: 'asc' });
+    await expect(heading).toBeFocused();
+    await expect(page.locator('th').filter({ has: heading })).toHaveAttribute('aria-sort', 'ascending');
+    await expect(page.locator('th').filter({ has: heading }).locator('svg')).toHaveCount(1);
+    expect(new URL(page.url()).searchParams.get('sort')).toBe(column.key);
+    expect(new URL(page.url()).searchParams.get('sort_order')).toBe('asc');
 
-  await page.getByLabel('Sort printers').selectOption('min_toner_asc');
-  await expect.poll(names).toEqual(['Dusk printer', 'Amber printer', 'Cedar printer', 'Blue printer']);
-  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'min_toner', sortOrder: 'asc' });
-
-  await page.getByLabel('Sort printers').selectOption('status');
-  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'status', sortOrder: 'asc' });
-  await expect(page.locator('th').filter({ has: supplyHeading })).toHaveAttribute('aria-sort', 'none');
+    await heading.click();
+    await expect.poll(names).toEqual(column.desc);
+    await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: column.key, sortOrder: 'desc' });
+    await expect(heading).toBeFocused();
+    await expect(page.locator('th').filter({ has: heading })).toHaveAttribute('aria-sort', 'descending');
+    expect(new URL(page.url()).searchParams.get('sort_order')).toBe('desc');
+  }
 
   await page.goto('/?sort=min_toner');
-  await expect(page.getByLabel('Sort printers')).toHaveValue('min_toner_asc');
-  await expect.poll(names).toEqual(['Dusk printer', 'Amber printer', 'Cedar printer', 'Blue printer']);
+  await expect.poll(names).toEqual(sortColumns[6].asc);
+  await page.goto('/?sort=not-a-column&sort_order=desc');
+  await expect.poll(names).toEqual(sortColumns[0].asc);
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'name', sortOrder: 'asc' });
+
+  await page.goto('/?sort=status&sort_order=desc');
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'system_status', sortOrder: 'desc' });
+  await expect(page.getByRole('button', { name: /^Sort by System status, currently descending/ })).toBeVisible();
+  await page.goto('/?sort=last_poll_at');
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'last_seen', sortOrder: 'asc' });
+
+  await page.goto('/?q=printer&attention=1&printer=printer-beta');
+  await expect.poll(names).toEqual(['Beta printer', 'Gamma printer']);
+  await expect(page.getByLabel('Search printers')).toHaveValue('printer');
+  await expect(page.getByRole('button', { name: /Needs attention/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('tr[aria-selected="true"]')).toHaveCount(1);
+  const filteredAddressHeading = page.getByRole('button', { name: /^Sort by Address/ });
+  await filteredAddressHeading.click();
+  await expect.poll(() => sortRequests.at(-1)).toEqual({ sortBy: 'address', sortOrder: 'asc' });
+  await expect(page.locator('tr[aria-selected="true"]')).toHaveCount(1);
+  const preservedParams = new URL(page.url()).searchParams;
+  expect(preservedParams.get('q')).toBe('printer');
+  expect(preservedParams.get('attention')).toBe('1');
+  expect(preservedParams.get('printer')).toBe('printer-beta');
+  expect(preservedParams.get('sort')).toBe('address');
 });

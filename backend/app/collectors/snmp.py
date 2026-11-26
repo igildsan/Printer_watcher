@@ -78,6 +78,15 @@ async def collect_snmp(address: str, community: str = "public") -> Collected:
             ObjectType,
             ObjectIdentity,
         )
+        activity = await _walk_activity(
+            engine,
+            CommunityData(community, mpModel=1),
+            target,
+            ContextData(),
+            walk_cmd,
+            ObjectType,
+            ObjectIdentity,
+        )
     finally:
         engine.close_dispatcher()
 
@@ -118,16 +127,64 @@ async def collect_snmp(address: str, community: str = "public") -> Collected:
         if description
         else "unknown"
     )
-    sections = ["identity", "status", "alerts"] + (["supplies"] if supplies else [])
+    sections = ["identity", "status", "activity", "alerts"] + (
+        ["supplies"] if supplies else []
+    )
     return Collected(
         "snmp_v2c",
         model=description[:160] if description else None,
         operational_status=device_status,
+        activity=activity,
         components={"printer": device_status},
         supplies=supplies,
         alerts=alerts,
         observed_sections=sections,
     )
+
+
+async def _walk_activity(
+    engine, community, target, context, walk_cmd, object_type, object_identity
+) -> str | None:
+    oid = "1.3.6.1.2.1.25.3.5.1.1"
+    try:
+        async for error, status, _index, bindings in walk_cmd(
+            engine,
+            community,
+            target,
+            context,
+            object_type(object_identity(oid)),
+            lexicographicMode=False,
+            lookupMib=False,
+        ):
+            if error or status:
+                return None
+            for object_id, value in bindings:
+                suffix = str(object_id).removeprefix(f"{oid}.")
+                if suffix != str(object_id):
+                    activity = _activity_from_status(value)
+                    if activity:
+                        return activity
+    except Exception:
+        return None
+    return None
+
+
+def _activity_from_status(value: object) -> str | None:
+    value_text = str(value).strip().casefold()
+    activity_by_value = {
+        "3": "idle",
+        "idle": "idle",
+        "idle(3)": "idle",
+        "4": "printing",
+        "printing": "printing",
+        "printing(4)": "printing",
+        "5": "warming_up",
+        "warmup": "warming_up",
+        "warm-up": "warming_up",
+        "warmup(5)": "warming_up",
+        "warm-up(5)": "warming_up",
+    }
+    return activity_by_value.get(value_text)
 
 
 async def _walk_alerts(
