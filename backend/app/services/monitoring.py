@@ -15,10 +15,20 @@ from app.models import (
     NotificationDelivery,
     PollRun,
     Printer,
+    PrinterUserEvent,
+    PrinterUserState,
     ReplacementCandidate,
     SupplyReading,
 )
-from app.notification_policy import alert_notification_category, category_enabled
+from app.notification_policy import (
+    DISCORD_NOTIFICATION_CATEGORIES,
+    NOTIFIABLE_SEVERITIES,
+    alert_notification_category,
+    category_enabled,
+    has_specific_or_noncritical_paper_issue,
+    notification_overrides,
+    notification_type,
+)
 from app.security import decrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -28,10 +38,10 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _adapter(printer: Printer) -> str | None:
+def _adapter(printer: Printer, detected_model: str | None = None) -> str | None:
     if printer.web_adapter:
         return printer.web_adapter
-    model = (printer.model or "").casefold()
+    model = (detected_model or printer.model or "").casefold()
     if "p2055" in model:
         return "hp_p2055"
     if "bizhub 4422" in model:
@@ -66,19 +76,26 @@ async def collect_printer(
             and isinstance(supply.get("percent"), int)
             for supply in result.supplies
         )
-        needs_web_activity = (
-            result.activity in (None, "idle") and _adapter(printer) is not None
-        )
+        adapter = _adapter(printer)
+        if adapter is None and _adapter(printer, result.model) == "ricoh_im_c4510":
+            adapter = "ricoh_im_c4510"
+        needs_web_activity = result.activity in (None, "idle") and adapter is not None
         needs_web_supplies = not has_numeric_toner or result.operational_status in (
             "warning",
             "error",
         )
-        if not needs_web_activity and not needs_web_supplies:
+        needs_web_status = needs_web_activity or needs_web_supplies
+        if not needs_web_status and adapter != "ricoh_im_c4510":
             return result
         try:
-            web_result = await collect_web(printer.address, _adapter(printer))
+            web_result = await collect_web(printer.address, adapter)
         except Exception:
             result.source = f"{result.source}+web_failed"
+            return result
+        if not needs_web_status:
+            if "panel_user" in web_result.observed_sections:
+                result.observed_sections.append("panel_user")
+                result.panel_user = web_result.panel_user
             return result
         return _merge_collections(result, web_result)
     if printer.collection_mode == "snmp_only":
@@ -183,6 +200,11 @@ def _merge_collections(primary: Collected, supplementary: Collected) -> Collecte
         serial_number=primary.serial_number or supplementary.serial_number,
         operational_status=operational_status,
         activity=activity,
+        panel_user=(
+            supplementary.panel_user
+            if "panel_user" in supplementary.observed_sections
+            else primary.panel_user
+        ),
         components=components,
         supplies=supplies,
         alerts=list(alerts_by_key.values()),
@@ -207,14 +229,34 @@ def _queue_alert(
     alert: AlertEpisode,
     transition: str,
     notification_category: str | None = None,
-) -> bool:
-    if transition == "recovered" or not category_enabled(db, notification_category):
-        return False
-    key = f"{alert.id}:{notification_category}"
+    queued_types: set[str] | None = None,
+) -> None:
+    if alert.severity not in NOTIFIABLE_SEVERITIES:
+        return
+    kind = notification_type(
+        alert.alert_key, alert.message, alert.severity, notification_category
+    )
+    if queued_types is not None and kind.key in queued_types:
+        return
+    override = notification_overrides(db, "discord").get(kind.key)
+    enabled = (
+        override
+        if override is not None
+        else category_enabled(db, notification_category)
+    )
+    if not enabled:
+        return
+
+    key = f"{alert.id}:{kind.key}"
+    event_keys = [key]
+    if notification_category is not None:
+        event_keys.append(f"{alert.id}:{notification_category}")
     if db.scalar(
-        select(NotificationDelivery.id).where(NotificationDelivery.event_key == key)
+        select(NotificationDelivery.id).where(
+            NotificationDelivery.event_key.in_(event_keys)
+        )
     ):
-        return False
+        return
     message = {
         "printer": printer.name,
         "address": printer.address,
@@ -222,10 +264,15 @@ def _queue_alert(
         "message": alert.message,
         "transition": transition,
         "notification_category": notification_category,
+        "notification_type": kind.key,
         "timestamp": utcnow().isoformat(),
     }
     db.add(NotificationDelivery(event_key=key, payload=message))
-    return True
+    if queued_types is not None and notification_category in {
+        "system_failure",
+        "paper_stop",
+    }:
+        queued_types.add(kind.key)
 
 
 def _normalize_alerts(
@@ -287,21 +334,12 @@ def _normalize_alerts(
                     "notification_category": "supply_low" if percent <= 5 else None,
                 }
 
-    specific_failure_categories = {
-        item.get("notification_category")
+    has_empty_supply_reading = any(
+        key.startswith("supply:")
+        and item.get("notification_category") == "supply_empty"
         for key, item in alerts.items()
-        if key not in {"device:operational", "device:communication"}
-    }
-    has_ignored_paper_alert = any(
-        item.get("notification_category") is None
-        and any(
-            word in str(item.get("message", "")).casefold()
-            for word in ("paper", "tray", "papir")
-        )
-        for key, item in alerts.items()
-        if key not in {"device:operational", "device:communication"}
     )
-    if "supply_empty" in specific_failure_categories:
+    if has_empty_supply_reading:
         for key in [
             key
             for key, item in alerts.items()
@@ -319,10 +357,12 @@ def _normalize_alerts(
             "notification_category": (
                 "system_failure"
                 if result.operational_status == "error"
-                and not has_ignored_paper_alert
-                and not (
-                    specific_failure_categories
-                    & {"system_failure", "paper_stop", "supply_empty"}
+                and not has_specific_or_noncritical_paper_issue(
+                    [
+                        item
+                        for key, item in alerts.items()
+                        if key not in {"device:operational", "device:communication"}
+                    ]
                 )
                 else None
             ),
@@ -351,9 +391,27 @@ def _reconcile_alerts(
     reported = _normalize_alerts(printer, result, threshold)
     may_resolve_devices = "alerts" in result.observed_sections
     may_resolve_supplies = "supplies" in result.observed_sections
-    queued_categories: set[str] = set()
+    queued_types: set[str] = set()
     for key, raw in reported.items():
         current = active.get(key)
+        if (
+            current is not None
+            and current.message != raw["message"]
+            and not key.startswith("supply:")
+            and key != "device:operational"
+        ):
+            previous_category = alert_notification_category(
+                {"key": key, "message": current.message, "severity": current.severity}
+            )
+            previous_type = notification_type(
+                key, current.message, current.severity, previous_category
+            )
+            new_type = notification_type(
+                key, raw["message"], raw["severity"], raw.get("notification_category")
+            )
+            if previous_type.key != new_type.key:
+                current.resolved_at = utcnow()
+                current = None
         if current is None:
             current = AlertEpisode(
                 printer_id=printer.id,
@@ -363,19 +421,14 @@ def _reconcile_alerts(
             )
             db.add(current)
             db.flush()
-            category = raw.get("notification_category")
-            deduplicate_category = category in {"system_failure", "paper_stop"}
-            queued = _queue_alert(
+            _queue_alert(
                 db,
                 printer,
                 current,
                 "opened",
-                category
-                if not deduplicate_category or category not in queued_categories
-                else None,
+                raw.get("notification_category"),
+                queued_types,
             )
-            if queued and deduplicate_category:
-                queued_categories.add(category)
         elif current.severity != raw["severity"]:
             previous_severity = current.severity
             current.severity = raw["severity"]
@@ -387,19 +440,14 @@ def _reconcile_alerts(
                 if ranking.get(raw["severity"], 0) > ranking.get(previous_severity, 0)
                 else "severity changed"
             )
-            category = raw.get("notification_category")
-            deduplicate_category = category in {"system_failure", "paper_stop"}
-            queued = _queue_alert(
+            _queue_alert(
                 db,
                 printer,
                 current,
                 transition,
-                category
-                if not deduplicate_category or category not in queued_categories
-                else None,
+                raw.get("notification_category"),
+                queued_types,
             )
-            if queued and deduplicate_category:
-                queued_categories.add(category)
         else:
             current.last_seen_at = utcnow()
             current.message = raw["message"]
@@ -411,7 +459,6 @@ def _reconcile_alerts(
         if not key.startswith("supply:") and not may_resolve_devices:
             continue
         current.resolved_at = utcnow()
-        _queue_alert(db, printer, current, "recovered")
 
 
 def _record_readings_and_candidates(
@@ -482,6 +529,36 @@ def _record_readings_and_candidates(
         )
 
 
+def _record_panel_user(
+    db: Session, printer_id: str, result: Collected | None, observed_at: datetime
+) -> None:
+    state = db.get(PrinterUserState, printer_id)
+    if result is None or "panel_user" not in result.observed_sections:
+        if state is not None:
+            state.available = False
+        return
+
+    previous = state.username if state is not None else None
+    current = result.panel_user
+    if current != previous:
+        for username, event in ((previous, "sign_out"), (current, "sign_in")):
+            if username is not None:
+                db.add(
+                    PrinterUserEvent(
+                        printer_id=printer_id,
+                        username=username,
+                        event=event,
+                        observed_at=observed_at,
+                    )
+                )
+    if state is None:
+        state = PrinterUserState(printer_id=printer_id)
+        db.add(state)
+    state.username = current
+    state.observed_at = observed_at
+    state.available = True
+
+
 def save_result(
     db: Session, printer: Printer, result: Collected, started: datetime
 ) -> None:
@@ -516,6 +593,7 @@ def save_result(
     printer.current_observation = existing
     printer.last_poll_at = now
     printer.consecutive_failures = 0
+    _record_panel_user(db, printer.id, result, now)
     _record_readings_and_candidates(db, printer, result)
     threshold_setting = db.get(AppSetting, "low_toner_threshold")
     threshold = (
@@ -549,6 +627,7 @@ def save_failure(
     )
     current["last_attempt_at"] = now.isoformat()
     printer.current_observation = current
+    _record_panel_user(db, printer.id, None, now)
     db.add(
         PollRun(
             printer_id=printer.id,
@@ -660,6 +739,8 @@ def cleanup_old_history(db: Session, retention_days: int = 90) -> tuple[int, int
         ).rowcount
         or 0
     )
+    db.execute(delete(PrinterUserEvent).where(PrinterUserEvent.observed_at < cutoff))
+    db.execute(delete(PrinterUserState).where(PrinterUserState.observed_at < cutoff))
     db.commit()
     return deleted_runs, deleted_readings
 
@@ -760,7 +841,21 @@ async def deliver_pending() -> None:
             return
         payload = dict(pending.payload)
         category = payload.get("notification_category")
-        if category != "test" and not category_enabled(db, category):
+        kind = payload.get("notification_type")
+        if not kind and category in DISCORD_NOTIFICATION_CATEGORIES:
+            episode = db.get(AlertEpisode, pending.event_key.partition(":")[0])
+            if episode is not None:
+                kind = notification_type(
+                    episode.alert_key,
+                    payload.get("message") or episode.message,
+                    payload.get("severity") or episode.severity,
+                    category,
+                ).key
+            else:
+                kind = category
+        override = notification_overrides(db, "discord").get(kind)
+        enabled = override if override is not None else category_enabled(db, category)
+        if category != "test" and not enabled:
             pending.status = "disabled"
             db.commit()
             return

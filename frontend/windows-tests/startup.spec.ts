@@ -58,6 +58,9 @@ test('runs the standalone Windows app and keeps encrypted printer settings after
     await startApp();
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Printer Watcher' })).toBeVisible();
+    const chime = await request.get((await page.locator('audio').getAttribute('src'))!);
+    expect(chime.ok()).toBeTruthy();
+    expect(chime.headers()['content-type']).toMatch(/^audio\//);
     expect((await request.get('/', { headers: { Host: 'other.example' } })).status()).toBe(400);
 
     await page.getByRole('button', { name: 'Add printer', exact: true }).click();

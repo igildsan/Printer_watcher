@@ -1,8 +1,10 @@
 import { Fragment, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Check, ChevronDown, Clock3, ExternalLink, Filter, LoaderCircle, Plus, Printer as PrinterIcon, RefreshCw, Search, Settings2, X } from 'lucide-react';
-import { api, type Candidate, type Printer, type Supply } from './api';
+import { api, type Candidate, type CriticalAlertFeed, type LoggedInUser, type Printer, type Supply } from './api';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { CriticalAlertToasts, type CriticalAlertToastControls } from '@/components/CriticalAlertToasts';
+import { NotificationPreferences, type NotificationChoices } from '@/components/NotificationPreferences';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -21,7 +23,15 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
-type Tab = 'status' | 'supplies' | 'replacements' | 'history' | 'edit';
+const detailTabs = {
+  status: 'Status',
+  supplies: 'Toner & supplies',
+  replacements: 'Replacement history',
+  history: 'Alert history',
+  'user-log': 'User Log',
+  edit: 'Edit',
+} as const;
+type Tab = keyof typeof detailTabs;
 type Dialog = 'add' | 'settings' | null;
 type SortKey = 'name' | 'address' | 'model' | 'system_status' | 'activity' | 'current_issue' | 'min_toner' | 'last_seen';
 
@@ -60,6 +70,48 @@ function supplyColor(supply: Supply): SupplyColor {
 function formatTime(value?: string | null) {
   if (!value) return 'Never';
   return new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Copenhagen', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
+}
+
+function loggedInUserLabel(user?: LoggedInUser) {
+  if (user?.status === 'signed_in' && user.username) return user.username;
+  return user?.status === 'signed_out' ? 'No one signed in' : 'Unavailable';
+}
+
+function PrinterUserLog({ printer }: { printer: Printer }) {
+  const [page, setPage] = useState(1);
+  const history = useQuery({
+    queryKey: ['printer-user-log', printer.id, page],
+    queryFn: () => api.userLog(printer.id, page),
+    refetchInterval: 5000,
+  });
+  const current = printer.logged_in_user;
+  return <div className="user-log">
+    <div className="subsection-heading"><div>
+      <h3>Logged-in user</h3>
+      <p>{loggedInUserLabel(current)}</p>
+    </div>{current?.observed_at && <time dateTime={current.observed_at}>Observed at {formatTime(current.observed_at)}</time>}</div>
+    <h3>Recent sign-ins and sign-outs</h3>
+    {history.isPending ? <div className="subtle-loading" role="status"><LoaderCircle className="spin" size={16} /> Loading user log…</div>
+      : history.isError ? <div className="user-log-actions">
+        <p role="alert">Could not load the user log.</p>
+        <Button variant="outline" size="sm" onClick={() => void history.refetch()}>Retry</Button>
+      </div>
+      : history.data.items.length > 0 ? <Table aria-label="Observed user events">
+        <TableHeader><TableRow>
+          <TableHead scope="col">User</TableHead><TableHead scope="col">Event</TableHead><TableHead scope="col">Observed at</TableHead>
+        </TableRow></TableHeader>
+        <TableBody>{history.data.items.map(item => <TableRow key={item.id}>
+          <td>{item.username}</td>
+          <td>{item.event === 'sign_in' ? 'Signed in' : 'Signed out'}</td>
+          <td><time dateTime={item.observed_at}>{formatTime(item.observed_at)}</time></td>
+        </TableRow>)}</TableBody>
+      </Table> : <p className="history-empty">No user events recorded on this page.</p>}
+    {history.data && (page > 1 || history.data.total > page * history.data.page_size) && <div className="user-log-actions" role="navigation" aria-label="User log pages">
+      <Button variant="outline" size="sm" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous</Button>
+      <span>Page {page}</span>
+      <Button variant="outline" size="sm" disabled={history.data.total <= page * history.data.page_size} onClick={() => setPage(page + 1)}>Next</Button>
+    </div>}
+  </div>;
 }
 
 function statusLabel(printer: Printer) {
@@ -166,6 +218,8 @@ function App() {
   const [error, setError] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dialogTriggerRef = useRef<HTMLElement | null>(null);
+  const criticalAlertToastsRef = useRef<CriticalAlertToastControls>(null);
+  const [alertAnnouncer, setAlertAnnouncer] = useState<HTMLDivElement | null>(null);
 
   const queryString = useMemo(() => new URLSearchParams({ search, attention_needed: String(attention), sort_by: sortBy, sort_order: sortOrder }).toString(), [search, attention, sortBy, sortOrder]);
   const printersQuery = useQuery({ queryKey: ['printers', queryString], queryFn: () => api.listPrinters(new URLSearchParams(queryString)), placeholderData: previousData => previousData, refetchInterval: 5000 });
@@ -174,10 +228,15 @@ function App() {
   const detailQuery = useQuery({ queryKey: ['printer', selected?.id], queryFn: () => api.getPrinter(selected!.id), enabled: Boolean(selected?.id), refetchInterval: 5000 });
   const replacementsQuery = useQuery({ queryKey: ['replacements', selected?.id], queryFn: () => api.replacements(selected!.id), enabled: Boolean(selected?.id) && detailTab === 'replacements' });
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
+  const [notificationChoices, setNotificationChoices] = useState<NotificationChoices>({});
+  const [savingSettings, setSavingSettings] = useState(false);
 
   function refresh() {
     setMessage('Refresh queued');
-    api.refresh(selected?.id).then(() => queryClient.invalidateQueries({ queryKey: ['printers'] })).catch(reason => setError(reason.message));
+    api.refresh(selected?.id).then(() => {
+      void queryClient.invalidateQueries({ queryKey: ['printer-user-log'] });
+      return queryClient.invalidateQueries({ queryKey: ['printers'] });
+    }).catch(reason => setError(reason.message));
   }
 
   const addMutation = useMutation({ mutationFn: api.addPrinter, onSuccess: printer => { setDialog(null); setForm(emptyForm); setSelectedId(printer.id); setDetailTab('status'); setMessage('Printer added. First poll started.'); queryClient.invalidateQueries({ queryKey: ['printers'] }); }, onError: reason => setError(reason.message) });
@@ -248,19 +307,29 @@ function App() {
 
   async function saveSettings(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!settingsQuery.data || savingSettings) return;
     const data = new FormData(event.currentTarget);
     const input: Record<string, unknown> = { poll_interval_seconds: Number(data.get('poll_interval_seconds')), low_toner_threshold: Number(data.get('low_toner_threshold')) };
-    input.discord_notifications = {
-      supply_low: data.get('discord_supply_low') === 'on',
-      supply_empty: data.get('discord_supply_empty') === 'on',
-      system_failure: data.get('discord_system_failure') === 'on',
-      paper_stop: data.get('discord_paper_stop') === 'on',
-    };
+    input.notification_preferences = notificationChoices;
     const webhook = String(data.get('discord_webhook') ?? '').trim();
     if (webhook) input.discord_webhook = webhook;
     if (data.get('clear_discord_webhook') === 'on') input.clear_discord_webhook = true;
-    try { await api.saveSettings(input); setMessage('Settings saved'); setDialog(null); queryClient.invalidateQueries({ queryKey: ['settings'] }); }
+    setError('');
+    setSavingSettings(true);
+    try {
+      const settings = await api.saveSettings(input);
+      await queryClient.cancelQueries({ queryKey: ['critical-alerts'] });
+      queryClient.setQueryData<CriticalAlertFeed>(['critical-alerts'], previous => previous && {
+        ...previous,
+        toast_notification_overrides: settings.toast_notification_overrides,
+      });
+      queryClient.setQueryData(['settings'], settings);
+      void queryClient.invalidateQueries({ queryKey: ['critical-alerts'] });
+      setMessage('Settings saved');
+      setDialog(null);
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not save settings'); }
+    finally { setSavingSettings(false); }
   }
 
   function saveManualReplacement(event: React.FormEvent<HTMLFormElement>) {
@@ -281,10 +350,10 @@ function App() {
     return <Card id={`printer-details-${selected.id}`} className="detail-panel p-0 gap-0" role="region" aria-label={`${selected.name} details`}>
       <Tabs className="detail-tabs gap-0" value={detailTab} onValueChange={value => { if (value === 'edit') beginEdit(); else setDetailTab(value as Tab); }}>
         <div className="detail-tabbar">
-          <TabsList aria-label="Printer details">{(['status', 'supplies', 'replacements', 'history', 'edit'] as Tab[]).map(tab => <TabsTrigger key={tab} value={tab}>{tab === 'status' ? 'Status' : tab === 'supplies' ? 'Toner & supplies' : tab === 'replacements' ? 'Replacement history' : tab === 'history' ? 'Alert history' : 'Edit'}{tab === 'replacements' && candidates.length > 0 && <Badge variant="secondary" className="tab-count">{candidates.length}</Badge>}{tab === 'history' && (detail?.alerts.length ?? 0) > 0 && <Badge variant="secondary" className="tab-count">{detail?.alerts.length}</Badge>}</TabsTrigger>)}</TabsList>
+          <TabsList aria-label="Printer details">{(Object.keys(detailTabs) as Tab[]).map(tab => <TabsTrigger key={tab} value={tab}>{detailTabs[tab]}{tab === 'replacements' && candidates.length > 0 && <Badge variant="secondary" className="tab-count">{candidates.length}</Badge>}{tab === 'history' && (detail?.alerts.length ?? 0) > 0 && <Badge variant="secondary" className="tab-count">{detail?.alerts.length}</Badge>}</TabsTrigger>)}</TabsList>
         </div>
       <TabsContent value={detailTab} className="detail-content">
-        {detailTab === 'edit' ? <PrinterEditForm form={form} onChange={updateForm} onSubmit={submitEdit} onCancel={() => { setError(''); setDetailTab('status'); }} error={error} isSaving={updateMutation.isPending} /> : detailQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={17} />Loading printer details…</div> : detailTab === 'status' ? (
+        {detailTab === 'user-log' ? <PrinterUserLog key={selected.id} printer={selected} /> : detailTab === 'edit' ? <PrinterEditForm form={form} onChange={updateForm} onSubmit={submitEdit} onCancel={() => { setError(''); setDetailTab('status'); }} error={error} isSaving={updateMutation.isPending} /> : detailQuery.isPending ? <div className="subtle-loading"><LoaderCircle className="spin" size={17} />Loading printer details…</div> : detailTab === 'status' ? (
           <div className="status-layout">
             <div className="status-list">
               <div className="status-row"><span className={`status-icon ${toneFor(selected)}`}><i /></span><span className="status-label">Overall</span><strong>{statusLabel(selected)}</strong></div>
@@ -308,7 +377,11 @@ function App() {
         <span className="live-indicator"><i /> Local monitor</span>
         <span className="top-separator" />
         <span className="updated-label"><Clock3 size={14} /> Updated {formatTime(printers.reduce<string | null>((latest, item) => !latest || (item.last_poll_at && item.last_poll_at > latest) ? item.last_poll_at ?? latest : latest, null))}</span>
-        <Button variant="ghost" size="icon" className="settings-button" aria-label="Settings" onClick={event => { dialogTriggerRef.current = event.currentTarget; setError(''); setDialog('settings'); }}><Settings2 size={18} /></Button>
+        <div>
+          <CriticalAlertToasts ref={criticalAlertToastsRef} announcerContainer={alertAnnouncer ?? undefined}>
+            <Button variant="ghost" size="icon" className="settings-button" aria-label="Settings" onClick={event => { dialogTriggerRef.current = event.currentTarget; setError(''); setNotificationChoices({}); void settingsQuery.refetch(); setDialog('settings'); }}><Settings2 size={18} /></Button>
+          </CriticalAlertToasts>
+        </div>
       </div>
     </header>
 
@@ -325,12 +398,13 @@ function App() {
         </div>
       </div>
 
-      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address to start monitoring your fleet.'}</p>{!search && !attention && <Button onClick={openAdd}><Plus size={16} /> Add your first printer</Button>}</div> : <Table className="printer-table" containerClassName="table-scroll"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="activity-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><TableHeader><TableRow>
+      {printersQuery.isPending ? <div className="loading-state"><LoaderCircle className="spin" size={22} />Loading printers…</div> : printers.length === 0 ? <div className="empty-state"><div className="empty-icon"><PrinterIcon size={23} /></div><h2>{search || attention ? 'No printers match this view' : 'No printers added yet'}</h2><p>{search || attention ? 'Adjust the search or turn off the attention filter.' : 'Add a printer by IP address to start monitoring your fleet.'}</p>{!search && !attention && <Button onClick={openAdd}><Plus size={16} /> Add your first printer</Button>}</div> : <Table className="printer-table" containerClassName="table-scroll"><colgroup><col className="printer-col" /><col className="address-col" /><col className="model-col" /><col className="status-col" /><col className="activity-col" /><col className="logged-in-user-col" /><col className="issue-col" /><col className="supplies-col" /><col className="last-seen-col" /></colgroup><TableHeader><TableRow>
         <SortableTableHead label="Printer" column="name" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
         <SortableTableHead label="Address" column="address" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
         <SortableTableHead label="Model" column="model" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
         <SortableTableHead label="System status" column="system_status" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
         <SortableTableHead label="Activity" column="activity" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
+        <TableHead scope="col">Logged-in user</TableHead>
         <SortableTableHead label="Current issue" column="current_issue" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
         <SortableTableHead label="Supplies" column="min_toner" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
         <SortableTableHead label="Last seen" column="last_seen" activeColumn={sortBy} order={sortOrder} onSort={updateSort} />
@@ -349,6 +423,7 @@ function App() {
           <td className="model-cell" title={printer.model || 'Model not detected'}>{printer.model || 'Model not detected'}</td>
           <td><Badge variant={systemTone === 'danger' ? 'destructive' : systemTone === 'warning' ? 'secondary' : 'outline'} className={`state-pill ${systemTone}`}><i />{printer.stale ? 'Stale' : systemStatusLabel(systemState)}</Badge></td>
           <td><span className={`activity-value ${printer.activity ?? 'unknown'}`}>{activityLabel(printer.activity)}</span></td>
+          <td className="logged-in-user-cell" title={loggedInUserLabel(printer.logged_in_user)}>{loggedInUserLabel(printer.logged_in_user)}</td>
           <td className={issue === '—' ? 'muted-cell' : stateTone === 'danger' ? 'issue-danger' : stateTone === 'warning' ? 'issue-warning' : 'muted-cell'}>{issue}</td>
           <td className="supplies-cell"><div className="mini-supplies" role="group" aria-label="Supply levels">{printerSupplies.length ? printerSupplies.map(supply => {
             const percent = typeof supply.percent === 'number' ? Math.min(100, Math.max(0, supply.percent)) : null;
@@ -364,16 +439,16 @@ function App() {
           }) : <span className="muted-cell">Unknown</span>}</div></td>
           <td className="last-seen">{formatTime(printer.current_observation.last_success_at)}</td>
         </tr>
-        {isSelected && <tr className="expanded-detail-row"><td colSpan={8}>{renderSelectedDetails()}</td></tr>}
+        {isSelected && <tr className="expanded-detail-row"><td colSpan={9}>{renderSelectedDetails()}</td></tr>}
         </Fragment>;
         })}</TableBody></Table>}
     </Card>
 
     <footer className="footer"><span><span className="footer-dot" /> Data stored locally</span><span>Refresh interval 60 seconds</span></footer>
 
-    <Dialog open={Boolean(dialog)} onOpenChange={open => { if (!open) closeDialog(); }}>
+    <Dialog open={Boolean(dialog)} onOpenChange={open => { if (!open && !savingSettings) closeDialog(); }}>
       <DialogContent className="dialog sm:max-w-[510px] gap-0" showCloseButton={false} onOpenAutoFocus={event => { const initialFocus = (event.currentTarget as HTMLElement).querySelector<HTMLElement>('[data-dialog-autofocus]'); if (initialFocus) { event.preventDefault(); initialFocus.focus(); } }} onCloseAutoFocus={event => { event.preventDefault(); if (dialogTriggerRef.current?.isConnected) dialogTriggerRef.current.focus(); else searchInputRef.current?.focus(); }}>
-        <DialogHeader className="dialog-heading"><div><span className="eyebrow">{dialog === 'settings' ? 'PREFERENCES' : 'NEW DEVICE'}</span><DialogTitle>{dialog === 'settings' ? 'Monitor settings' : 'Add printer'}</DialogTitle><DialogDescription className="sr-only">{dialog === 'settings' ? 'Configure polling and notifications.' : 'Add a printer to the local monitor.'}</DialogDescription></div><DialogClose asChild><Button variant="ghost" size="icon" aria-label="Close dialog"><X size={18} /></Button></DialogClose></DialogHeader>
+        <DialogHeader className="dialog-heading"><div><span className="eyebrow">{dialog === 'settings' ? 'PREFERENCES' : 'NEW DEVICE'}</span><DialogTitle>{dialog === 'settings' ? 'Monitor settings' : 'Add printer'}</DialogTitle><DialogDescription className="sr-only">{dialog === 'settings' ? 'Configure polling and notifications.' : 'Add a printer to the local monitor.'}</DialogDescription></div>{dialog === 'add' && <DialogClose asChild><Button variant="ghost" size="icon" aria-label="Close dialog"><X size={18} /></Button></DialogClose>}</DialogHeader>
         {error && <div className="form-error" role="alert">{error}</div>}
         {dialog === 'add' && <form className="form-stack" onSubmit={event => { event.preventDefault(); const input = { ...form, web_adapter: form.web_adapter || null, community: form.community || undefined }; addMutation.mutate(input); }}>
           <Label>Display name<Input data-dialog-autofocus required maxLength={120} value={form.name} onChange={event => updateForm('name', event.target.value)} placeholder="e.g. Office copier" /></Label>
@@ -384,6 +459,7 @@ function App() {
           <p className="form-hint">Only IPv4 addresses in configured printer networks are accepted. Community strings are encrypted before storage.</p>
           <div className="dialog-actions"><Button type="button" variant="outline" onClick={closeDialog}>Cancel</Button><Button type="submit" disabled={addMutation.isPending}>{addMutation.isPending && <LoaderCircle className="spin" size={15} />}Add printer</Button></div>
         </form>}
+        {dialog === 'settings' && <div ref={setAlertAnnouncer} />}
         {dialog === 'settings' && settingsQuery.isPending && <p className="form-hint">Loading monitor settings…</p>}
         {dialog === 'settings' && settingsQuery.isError && !settingsQuery.data && <div className="form-error" role="alert">Could not load monitor settings. <Button type="button" variant="link" size="sm" onClick={() => settingsQuery.refetch()}>Retry</Button></div>}
         {dialog === 'settings' && settingsQuery.data && <form className="form-stack" onSubmit={saveSettings}>
@@ -391,14 +467,25 @@ function App() {
           <Label>Low toner warning threshold, percent<Input name="low_toner_threshold" type="number" min="1" max="50" defaultValue={settingsQuery.data.low_toner_threshold ?? 20} /></Label>
           <Label>Discord webhook URL<Input name="discord_webhook" type="password" autoComplete="new-password" placeholder={settingsQuery.data.discord_configured ? 'Saved securely; enter a new URL to replace' : 'https://discord.com/api/webhooks/…'} /></Label>
           {settingsQuery.data.discord_configured && <div className="checkbox-option"><Checkbox id="clear-discord-webhook" name="clear_discord_webhook" value="on" aria-label="Clear saved webhook" /><Label htmlFor="clear-discord-webhook">Clear saved webhook</Label></div>}
-          <fieldset className="notification-options"><legend>Discord notifications</legend>
-            <div className="checkbox-option"><Checkbox id="discord-supply-low" name="discord_supply_low" value="on" defaultChecked={settingsQuery.data.discord_notifications.supply_low ?? true} aria-label="Toner or ink at 5% or lower" /><Label htmlFor="discord-supply-low">Toner or ink at 5% or lower</Label></div>
-            <div className="checkbox-option"><Checkbox id="discord-supply-empty" name="discord_supply_empty" value="on" defaultChecked={settingsQuery.data.discord_notifications.supply_empty ?? true} aria-label="Toner or ink is empty" /><Label htmlFor="discord-supply-empty">Toner or ink is empty</Label></div>
-            <div className="checkbox-option"><Checkbox id="discord-system-failure" name="discord_system_failure" value="on" defaultChecked={settingsQuery.data.discord_notifications.system_failure ?? true} aria-label="Printer system failure or unreachable" /><Label htmlFor="discord-system-failure">Printer system failure or unreachable</Label></div>
-            <div className="checkbox-option"><Checkbox id="discord-paper-stop" name="discord_paper_stop" value="on" defaultChecked={settingsQuery.data.discord_notifications.paper_stop ?? true} aria-label="Paper jam or confirmed paper stop" /><Label htmlFor="discord-paper-stop">Paper jam or confirmed paper stop</Label></div>
-          </fieldset>
-          <p className="form-hint">Empty trays and low paper do not alert; paper jams and confirmed paper stops do. Supplies above 5% are ignored. The test message ignores these preferences. Your webhook is write-only and encrypted at rest.</p>
-          <div className="dialog-actions spread"><Button type="button" variant="outline" onClick={() => api.testNotification().then(() => setMessage('Discord test message queued')).catch(reason => setError(reason.message))}>Send test message</Button><span /><Button type="button" variant="outline" onClick={closeDialog}>Cancel</Button><Button type="submit" disabled={!settingsQuery.data}>Save settings</Button></div>
+          <NotificationPreferences types={settingsQuery.data.notification_types} choices={notificationChoices} onToggle={(channel, type, checked) => {
+            setNotificationChoices(previous => {
+              const changes = { ...previous[channel] };
+              if (checked === type[channel]) delete changes[type.key];
+              else changes[type.key] = checked;
+              return { ...previous, [channel]: changes };
+            });
+          }} />
+          <p className="form-hint">A dash uses the monitor’s default. Printer-specific alert types appear after detection. Test messages and toasts work independently of these settings.</p>
+          <div className="dialog-actions settings-actions">
+            <div>
+              <Button type="button" variant="outline" size="sm" onClick={() => api.testNotification().then(() => setMessage('Discord test message queued')).catch(reason => setError(reason.message))}>Send test message</Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => criticalAlertToastsRef.current?.preview()}>Test alert toast</Button>
+            </div>
+            <div>
+              <Button type="button" variant="outline" onClick={closeDialog} disabled={savingSettings}>Cancel</Button>
+              <Button type="submit" disabled={savingSettings}>Save settings</Button>
+            </div>
+          </div>
         </form>}
       </DialogContent>
     </Dialog>

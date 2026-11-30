@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -67,11 +67,35 @@ class ReplacementCreate(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class CriticalAlertOut(BaseModel):
+    id: str
+    printer_name: str
+    category: (
+        Literal["paper_stop", "supply_empty", "system_failure", "supply_low"] | None
+    )
+    message: str
+    notification_type: str | None = None
+    toast_enabled: bool | None = None
+
+
+class CriticalAlertFeedOut(BaseModel):
+    items: list[CriticalAlertOut]
+    toast_notification_overrides: dict[str, bool] | None = None
+
+
 class DiscordNotificationSettings(BaseModel):
     supply_low: bool = True
     supply_empty: bool = True
     system_failure: bool = True
     paper_stop: bool = True
+
+
+NotificationTypeKey = Annotated[str, Field(pattern=r"^[a-z0-9_]{1,73}$")]
+
+
+class NotificationPreferencesUpdate(BaseModel):
+    discord: dict[NotificationTypeKey, bool] = Field(default_factory=dict)
+    toast: dict[NotificationTypeKey, bool] = Field(default_factory=dict)
 
 
 class SettingsUpdate(BaseModel):
@@ -80,3 +104,4 @@ class SettingsUpdate(BaseModel):
     discord_webhook: str | None = Field(default=None, max_length=2000)
     clear_discord_webhook: bool = False
     discord_notifications: DiscordNotificationSettings | None = None
+    notification_preferences: NotificationPreferencesUpdate | None = None

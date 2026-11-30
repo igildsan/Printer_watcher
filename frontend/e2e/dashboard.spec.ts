@@ -6,6 +6,7 @@ test.beforeEach(async ({ request }) => {
       poll_interval_seconds: 60,
       low_toner_threshold: 20,
       discord_notifications: { supply_low: true, supply_empty: true, system_failure: true, paper_stop: true },
+      notification_preferences: { discord: { supply_low: true, paper_jam: true, paper_stop: true } },
     },
   });
   const response = await request.get('http://127.0.0.1:8000/api/printers');
@@ -24,7 +25,7 @@ test('adds a printer and expands its details inline in the fleet table', async (
   await expect(toolbarActions.getByRole('button', { name: 'Import CSV' })).toHaveCount(0);
   await expect(refreshButton).toBeVisible();
   await expect(addButton).toBeVisible();
-  await expect(page.locator('.topbar').getByRole('button')).toHaveCount(1);
+  await expect(page.locator('.topbar').getByRole('button', { name: 'Notifications' })).toBeVisible();
   const settingsButton = page.getByRole('button', { name: 'Settings' });
   await expect(settingsButton).toHaveAccessibleName('Settings');
   await expect(page.getByRole('region', { name: 'Fleet summary' })).toHaveCount(0);
@@ -56,7 +57,8 @@ test('adds a printer and expands its details inline in the fleet table', async (
   await expect(row.locator('td').nth(4)).toHaveText('—');
   const expandedRow = page.locator('.expanded-detail-row');
   await expect(expandedRow).toHaveCount(1);
-  await expect(expandedRow.locator('td')).toHaveAttribute('colspan', '8');
+  const fleetColumns = await page.getByRole('columnheader', { includeHidden: true }).count();
+  await expect(expandedRow.locator(':scope > td')).toHaveAttribute('colspan', String(fleetColumns));
   const selectedDetails = expandedRow.getByRole('region', { name: 'Playwright office printer details' });
   await expect(selectedDetails).toBeVisible();
   const detailsBounds = await selectedDetails.boundingBox();
@@ -428,25 +430,59 @@ test('saves the polling interval and low toner threshold', async ({ page, reques
   expect(await response.json()).toMatchObject({ poll_interval_seconds: 90, low_toner_threshold: 15 });
 });
 
-test('lets each Discord alert category be selected and persisted', async ({ page, request }) => {
+test('lets individual Discord alerts be selected and persisted', async ({ page, request }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Settings' }).click();
-  await expect(page.getByRole('group', { name: 'Discord notifications' })).toBeVisible();
-  await expect(page.getByText(/Empty trays and low paper do not alert; paper jams and confirmed paper stops do\./)).toBeVisible();
-  await expect(page.getByLabel('Toner or ink at 5% or lower')).toBeChecked();
-  await page.getByLabel('Toner or ink at 5% or lower').uncheck();
-  await page.getByLabel('Paper jam or confirmed paper stop').uncheck();
+  const dialog = page.getByRole('dialog', { name: 'Monitor settings' });
+  await expect(dialog.getByRole('heading', { name: 'Alert notifications' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Close dialog' })).toHaveCount(0);
+  const toner = dialog.getByRole('table', { name: 'Toner & ink' });
+  const paper = dialog.getByRole('table', { name: 'Paper & trays' });
+  const tonerThreshold = toner.getByRole('checkbox', { name: 'Discord: Toner or ink at 5% or lower' });
+  await expect(tonerThreshold).toBeChecked();
+  await tonerThreshold.uncheck();
+  await paper.getByRole('checkbox', { name: 'Discord: Paper jam', exact: true }).uncheck();
   await page.getByRole('dialog').getByRole('button', { name: 'Save settings' }).click();
   await expect(page.getByText('Settings saved')).toBeVisible();
 
   const response = await request.get('http://127.0.0.1:8000/api/settings');
   await expect(response).toBeOK();
-  expect((await response.json()).discord_notifications).toEqual({
-    supply_low: false,
-    supply_empty: true,
-    system_failure: true,
-    paper_stop: false,
+  const { notification_types } = await response.json();
+  expect(notification_types).toEqual(expect.arrayContaining([
+    expect.objectContaining({ key: 'supply_low', discord: false, toast: false }),
+    expect.objectContaining({ key: 'supply_empty', discord: true, toast: true }),
+    expect.objectContaining({ key: 'paper_jam', discord: false, toast: true }),
+    expect.objectContaining({ key: 'paper_stop', discord: true, toast: true }),
+  ]));
+});
+
+test('configures standard alerts from their category before they are reported', async ({ page, request }) => {
+  await request.patch('/api/settings', {
+    data: { notification_preferences: { discord: { snmp_30208: false }, toast: { snmp_30208: false } } },
   });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Monitor settings' });
+  await expect(dialog.getByRole('searchbox', { name: 'Search alert types' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Show all standard alert types' })).toHaveCount(0);
+  const category = dialog.getByRole('button', { name: 'Finishing equipment', exact: true });
+  await expect(category).toHaveAttribute('aria-expanded', 'false');
+  await category.press('Enter');
+  const finishing = dialog.getByRole('table', { name: 'Finishing equipment' });
+  await expect(finishing.getByRole('checkbox', { name: 'Discord: Stapler recoverable failure' })).toHaveAttribute('aria-checked', 'mixed');
+  const discord = finishing.getByRole('checkbox', { name: 'Discord: Stapler jam' });
+  const toast = finishing.getByRole('checkbox', { name: 'Dashboard toasts: Stapler jam' });
+  await expect(discord).not.toBeChecked();
+  await toast.check();
+  await category.click();
+  await expect(finishing).toBeHidden();
+  await dialog.getByRole('button', { name: 'Save settings' }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await category.click();
+  await expect(toast).toBeChecked();
+  await expect(discord).not.toBeChecked();
 });
 
 test('sorts every printer column in both directions and keeps the clicked header focused', async ({ page }) => {

@@ -1,3 +1,118 @@
+def test_critical_active_alerts_are_fleet_wide_and_independent_of_discord(
+    client, db_session
+):
+    from app.models import AlertEpisode, AppSetting, Printer, now_utc
+
+    def add_printer(name, suffix, **kwargs):
+        printer = Printer(name=name, address=f"192.168.12.{suffix}", **kwargs)
+        db_session.add(printer)
+        db_session.flush()
+        return printer
+
+    def add_alert(printer, key, severity, message, **kwargs):
+        alert = AlertEpisode(
+            printer_id=printer.id,
+            alert_key=key,
+            severity=severity,
+            message=message,
+            **kwargs,
+        )
+        db_session.add(alert)
+        db_session.flush()
+        return alert.id
+
+    office = add_printer("Office", 201)
+    lobby = add_printer("Lobby", 202)
+    warehouse = add_printer("Warehouse", 203)
+    shipping = add_printer("Shipping", 204)
+    paused = add_printer("Paused", 205, enabled=False)
+    archived = add_printer("Archived", 206, archived_at=now_utc())
+    db_session.add(
+        AppSetting(
+            key="discord_notifications",
+            value={
+                "value": dict.fromkeys(
+                    ["paper_stop", "supply_empty", "system_failure"], False
+                )
+            },
+        )
+    )
+
+    jam = add_alert(office, "web:jam", "warning", "Paper jam in tray 2")
+    toner = add_alert(office, "supply:black:out", "critical", "Black toner is empty")
+    offline = add_alert(
+        lobby, "device:communication", "error", "Printer is unreachable"
+    )
+    failure = add_alert(warehouse, "snmp:fuser", "error", "Fuser system failure")
+    generic = add_alert(lobby, "device:operational", "error", "Printer status: error")
+    add_alert(office, "device:operational", "error", "Printer status: error")
+    add_alert(office, "supply:cyan:toner", "critical", "Cyan toner is at 2%")
+    add_alert(shipping, "device:operational", "error", "Printer status: error")
+    add_alert(shipping, "snmp:tray", "error", "Paper tray is empty")
+    add_alert(shipping, "snmp:resolved", "error", "Paper stop", resolved_at=now_utc())
+    add_alert(paused, "web:jam", "error", "Paper jam")
+    add_alert(archived, "web:jam", "error", "Paper jam")
+    db_session.commit()
+
+    response = client.get("/api/alerts/critical-active")
+    assert response.status_code == 200
+    assert response.json()["items"] == [
+        {
+            "id": jam,
+            "printer_name": "Office",
+            "category": "paper_stop",
+            "message": "Paper jam in tray 2",
+        },
+        {
+            "id": toner,
+            "printer_name": "Office",
+            "category": "supply_empty",
+            "message": "Black toner is empty",
+        },
+        {
+            "id": offline,
+            "printer_name": "Lobby",
+            "category": "system_failure",
+            "message": "Printer is unreachable",
+        },
+        {
+            "id": failure,
+            "printer_name": "Warehouse",
+            "category": "system_failure",
+            "message": "Fuser system failure",
+        },
+    ]
+    assert generic not in [item["id"] for item in response.json()["items"]]
+
+
+def test_web_only_empty_toner_reaches_alert_feed(client, db_session):
+    from app.models import Printer
+    from app.services.monitoring import Collected, _reconcile_alerts
+
+    printer = Printer(name="Web printer", address="192.168.12.207")
+    db_session.add(printer)
+    db_session.flush()
+    _reconcile_alerts(
+        db_session,
+        printer,
+        Collected(
+            "web",
+            operational_status="error",
+            alerts=[
+                {"key": "web:toner", "severity": "error", "message": "Toner is empty"}
+            ],
+            observed_sections=["alerts"],
+        ),
+        threshold=20,
+    )
+    db_session.commit()
+
+    items = client.get("/api/alerts/critical-active").json()["items"]
+    assert len(items) == 1
+    assert items[0]["category"] == "supply_empty"
+    assert items[0]["message"] == "Toner is empty"
+
+
 def test_create_printer_and_reject_public_or_duplicate_address(client):
     response = client.post(
         "/api/printers", json={"name": "Office", "address": "192.168.12.30"}

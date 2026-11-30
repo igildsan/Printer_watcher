@@ -5,6 +5,9 @@ test('serves the dashboard and stores a printer secret without manual setup', as
   expect(health.ok()).toBeTruthy();
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Printer Watcher' })).toBeVisible();
+  const chime = await request.get((await page.locator('audio').getAttribute('src'))!);
+  expect(chime.ok()).toBeTruthy();
+  expect(chime.headers()['content-type']).toMatch(/^audio\//);
 
   if (!process.env.EXPECT_PERSISTED) {
     await page.getByRole('button', { name: 'Add printer', exact: true }).click();

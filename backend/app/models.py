@@ -66,6 +66,32 @@ class Printer(Base):
     )
 
 
+class PrinterUserState(Base):
+    __tablename__ = "printer_user_states"
+
+    printer_id: Mapped[str] = mapped_column(
+        ForeignKey("printers.id", ondelete="CASCADE"), primary_key=True
+    )
+    username: Mapped[str | None] = mapped_column(String(255))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    available: Mapped[bool] = mapped_column(Boolean)
+
+
+class PrinterUserEvent(Base):
+    __tablename__ = "printer_user_events"
+    __table_args__ = (
+        Index("ix_printer_user_events_printer_time", "printer_id", "observed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    printer_id: Mapped[str] = mapped_column(
+        ForeignKey("printers.id", ondelete="CASCADE")
+    )
+    username: Mapped[str] = mapped_column(String(255))
+    event: Mapped[str] = mapped_column(String(12))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class PollRun(Base):
     __tablename__ = "poll_runs"
     id: Mapped[str] = mapped_column(

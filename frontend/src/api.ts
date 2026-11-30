@@ -9,6 +9,19 @@ export type Supply = {
   serial_number?: string | null;
 };
 
+export type LoggedInUser = {
+  status: 'signed_in' | 'signed_out' | 'unavailable';
+  username: string | null;
+  observed_at: string | null;
+};
+
+export type UserLogEvent = {
+  id: number;
+  username: string;
+  event: 'sign_in' | 'sign_out';
+  observed_at: string;
+};
+
 export type Printer = {
   id: string;
   name: string;
@@ -34,6 +47,7 @@ export type Printer = {
   low_toner?: boolean;
   status?: string;
   activity?: 'idle' | 'printing' | 'sleeping' | 'warming_up' | null;
+  logged_in_user?: LoggedInUser;
   min_toner?: number | null;
   stale?: boolean;
 };
@@ -47,6 +61,19 @@ export type Alert = {
   opened_at: string;
   last_seen_at: string;
   resolved_at: string | null;
+};
+
+export type CriticalAlert = {
+  id: string;
+  printer_name: string;
+  category: 'paper_stop' | 'supply_empty' | 'system_failure' | 'supply_low' | null;
+  message: string;
+  notification_type?: string;
+  toast_enabled?: boolean;
+};
+export type CriticalAlertFeed = {
+  items: CriticalAlert[];
+  toast_notification_overrides?: Record<string, boolean>;
 };
 
 export type Candidate = {
@@ -74,11 +101,20 @@ export type DiscordNotificationPreferences = {
   system_failure: boolean;
   paper_stop: boolean;
 };
+export type NotificationType = {
+  key: string;
+  label: string;
+  severity: 'warning' | 'error' | 'critical' | null;
+  discord: boolean | null;
+  toast: boolean | null;
+};
 export type Settings = {
   poll_interval_seconds: number;
   low_toner_threshold: number;
   discord_configured: boolean;
   discord_notifications: DiscordNotificationPreferences;
+  notification_types: NotificationType[];
+  toast_notification_overrides: Record<string, boolean>;
 };
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -92,8 +128,10 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  listCriticalAlerts: () => request<CriticalAlertFeed>('/api/alerts/critical-active?all_types=true'),
   listPrinters: (params: URLSearchParams) => request<Page<Printer>>(`/api/printers?${params}`),
   getPrinter: (id: string) => request<{ printer: Printer; alerts: Alert[]; replacement_candidates: Candidate[] }>(`/api/printers/${id}`),
+  userLog: (id: string, page: number) => request<Page<UserLogEvent>>(`/api/printers/${id}/user-log?page=${page}`),
   addPrinter: (input: Record<string, unknown>) => request<Printer>('/api/printers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
   updatePrinter: (id: string, input: Record<string, unknown>) => request<Printer>(`/api/printers/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }),
   archivePrinter: (id: string) => request<void>(`/api/printers/${id}`, { method: 'DELETE' }),

@@ -59,7 +59,9 @@ The app is open to users who can reach its port. Restrict that port using your s
 - Unknown supply readings remain unknown; the app does not treat them as empty.
 - Toner replacement suggestions require confirmation. You can also record a replacement manually.
 - Configure an incoming Discord webhook in Monitor settings. The webhook is encrypted at rest and is never returned through the API.
+- In Monitor settings, expand a category under **Alert notifications** to choose Discord and dashboard toasts independently for each alert type. You can configure standard alerts before they occur. Printer-specific types appear after detection. A dash means that channel follows the monitor's default for that alert.
 - Standard Printer-MIB data may not be fully implemented by every model. The UI records the collection source, timestamps, and parser diagnostics.
+- For Ricoh IM C4510 printers in Auto or Web only mode, the fleet shows the control-panel user from the guest status page. **User Log** shows sign-ins and sign-outs observed during polls and keeps them for 90 days. Sessions that begin and end between polls may be missed. Usernames are visible to people who can access the dashboard.
 
 ## CSV format
 

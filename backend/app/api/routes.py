@@ -2,6 +2,7 @@ import csv
 import ipaddress
 import io
 import re
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -15,7 +16,7 @@ from fastapi import (
     Query,
     UploadFile,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.collectors.network import normalize_address
@@ -26,12 +27,25 @@ from app.models import (
     AppSetting,
     NotificationDelivery,
     Printer,
+    PrinterUserEvent,
+    PrinterUserState,
     ReplacementCandidate,
     ReplacementRecord,
     SupplyReading,
 )
-from app.notification_policy import discord_notification_preferences
+from app.notification_policy import (
+    CRITICAL_ALERT_CATEGORIES,
+    NOTIFIABLE_SEVERITIES,
+    alert_notification_category,
+    discord_notification_preferences,
+    has_specific_or_noncritical_paper_issue,
+    notification_catalog,
+    notification_overrides,
+    notification_type,
+    save_notification_overrides,
+)
 from app.schemas import (
+    CriticalAlertFeedOut,
     PrinterCreate,
     PrinterOut,
     PrinterUpdate,
@@ -82,6 +96,26 @@ def _timestamp(value) -> float | None:
         return parsed.timestamp()
     except (OSError, OverflowError, TypeError, ValueError):
         return None
+
+
+def _logged_in_user(
+    printer: Printer, state: PrinterUserState | None, fresh_since: float
+) -> dict:
+    observed = _timestamp(state.observed_at) if state is not None else None
+    if (
+        not printer.enabled
+        or printer.collection_mode == "snmp_only"
+        or state is None
+        or not state.available
+        or observed is None
+        or observed < fresh_since
+    ):
+        return {"status": "unavailable", "username": None, "observed_at": None}
+    return {
+        "status": "signed_in" if state.username is not None else "signed_out",
+        "username": state.username,
+        "observed_at": datetime.fromtimestamp(observed, timezone.utc).isoformat(),
+    }
 
 
 def _system_status_label(row: dict) -> str:
@@ -197,14 +231,18 @@ def list_printers(
     page_size: int = Query(default=50, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    printers = db.scalars(
-        select(Printer).where(Printer.archived_at.is_(None)).order_by(Printer.name)
+    printers = db.execute(
+        select(Printer, PrinterUserState)
+        .outerjoin(PrinterUserState, Printer.id == PrinterUserState.printer_id)
+        .where(Printer.archived_at.is_(None))
+        .order_by(Printer.name)
     ).all()
     threshold = _setting(db, "low_toner_threshold", 20)
     stale_after = max(180, _setting(db, "poll_interval_seconds", 60) * 3)
+    fresh_since = utcnow().timestamp() - stale_after
     rows = []
     needle = search.strip().casefold()
-    for printer in printers:
+    for printer, user_state in printers:
         observation = printer.current_observation or {}
         supplies = observation.get("supplies", [])
         low = any(
@@ -245,6 +283,7 @@ def list_printers(
             "low_toner": low,
             "status": status_value,
             "stale": stale,
+            "logged_in_user": _logged_in_user(printer, user_state, fresh_since),
             "activity": (
                 _activity_from_observation(observation)
                 if not stale
@@ -399,12 +438,57 @@ def update_printer(printer_id: str, body: PrinterUpdate, db: Session = Depends(g
         raise HTTPException(
             422, detail={"code": "VALIDATION_ERROR", "message": "Unknown web adapter"}
         )
+    if any(
+        key in values and values[key] != getattr(printer, key)
+        for key in ("address", "web_adapter", "model", "collection_mode", "enabled")
+    ):
+        user_state = db.get(PrinterUserState, printer.id)
+        if user_state is not None:
+            if values.get("address", printer.address) != printer.address:
+                db.delete(user_state)
+            else:
+                user_state.available = False
     for key, value in values.items():
         setattr(printer, key, value)
     _set_community(printer, community)
     db.commit()
     db.refresh(printer)
     return printer
+
+
+@router.get("/printers/{printer_id}/user-log")
+def list_printer_user_log(
+    printer_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    _printer_or_404(db, printer_id)
+    entries = select(PrinterUserEvent).where(PrinterUserEvent.printer_id == printer_id)
+    total = db.scalar(select(func.count()).select_from(entries.subquery())) or 0
+    events = db.scalars(
+        entries.order_by(
+            PrinterUserEvent.observed_at.desc(), PrinterUserEvent.id.desc()
+        )
+        .limit(page_size)
+        .offset((page - 1) * page_size)
+    )
+    return _page(
+        [
+            {
+                "id": item.id,
+                "username": item.username,
+                "event": item.event,
+                "observed_at": item.observed_at.replace(
+                    tzinfo=timezone.utc
+                ).isoformat(),
+            }
+            for item in events
+        ],
+        page,
+        page_size,
+        total,
+    )
 
 
 @router.delete("/printers/{printer_id}", status_code=204)
@@ -654,6 +738,74 @@ def list_alerts(
     )
 
 
+@router.get(
+    "/alerts/critical-active",
+    response_model=CriticalAlertFeedOut,
+    response_model_exclude_unset=True,
+)
+def list_active_critical_alerts(all_types: bool = False, db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(AlertEpisode, Printer.name)
+        .join(Printer, Printer.id == AlertEpisode.printer_id)
+        .where(
+            AlertEpisode.resolved_at.is_(None),
+            Printer.enabled.is_(True),
+            Printer.archived_at.is_(None),
+        )
+        .order_by(AlertEpisode.opened_at, AlertEpisode.id)
+    )
+    classified = []
+    specific_by_printer = defaultdict(list)
+    for episode, printer_name in rows:
+        alert = {
+            "key": episode.alert_key,
+            "message": episode.message,
+            "severity": episode.severity,
+        }
+        alert["notification_category"] = alert_notification_category(alert)
+        classified.append((episode, printer_name, alert))
+        if episode.alert_key != "device:operational":
+            specific_by_printer[episode.printer_id].append(alert)
+
+    suppressed = {
+        printer_id
+        for printer_id, alerts in specific_by_printer.items()
+        if has_specific_or_noncritical_paper_issue(alerts)
+    }
+    toast_overrides = notification_overrides(db, "toast") if all_types else {}
+    items = []
+    for episode, printer_name, alert in classified:
+        category = alert["notification_category"]
+        if (
+            episode.alert_key == "device:operational"
+            and episode.printer_id in suppressed
+        ):
+            category = None
+        critical = category in CRITICAL_ALERT_CATEGORIES
+        if not critical and (
+            not all_types or episode.severity not in NOTIFIABLE_SEVERITIES
+        ):
+            continue
+        item = {
+            "id": episode.id,
+            "printer_name": printer_name,
+            "category": category,
+            "message": episode.message,
+        }
+        if all_types:
+            kind = notification_type(
+                episode.alert_key, episode.message, episode.severity, category
+            )
+            item.update(
+                notification_type=kind.key,
+                toast_enabled=toast_overrides.get(kind.key, critical),
+            )
+        items.append(item)
+    if all_types:
+        return {"items": items, "toast_notification_overrides": toast_overrides}
+    return {"items": items}
+
+
 @router.get("/printers/{printer_id}/replacement-candidates")
 def list_candidates(printer_id: str, db: Session = Depends(get_db)):
     _printer_or_404(db, printer_id)
@@ -757,11 +909,18 @@ def create_replacement(
 @router.get("/settings")
 def get_settings(db: Session = Depends(get_db)):
     webhook = db.get(AppSetting, "discord_webhook")
+    discord_defaults = discord_notification_preferences(db)
+    discord_overrides = notification_overrides(db, "discord")
+    toast_overrides = notification_overrides(db, "toast")
     return {
         "poll_interval_seconds": _setting(db, "poll_interval_seconds", 60),
         "low_toner_threshold": _setting(db, "low_toner_threshold", 20),
         "discord_configured": webhook is not None,
-        "discord_notifications": discord_notification_preferences(db),
+        "discord_notifications": discord_defaults,
+        "toast_notification_overrides": toast_overrides,
+        "notification_types": notification_catalog(
+            db, discord_defaults, discord_overrides, toast_overrides
+        ),
     }
 
 
@@ -771,6 +930,7 @@ def update_settings(body: SettingsUpdate, db: Session = Depends(get_db)):
     webhook = values.pop("discord_webhook", None)
     clear_webhook = values.pop("clear_discord_webhook", False)
     discord_notifications = values.pop("discord_notifications", None)
+    notification_preferences = values.pop("notification_preferences", None)
     if webhook:
         parsed = urlparse(webhook)
         if (
@@ -798,6 +958,8 @@ def update_settings(body: SettingsUpdate, db: Session = Depends(get_db)):
         current = discord_notification_preferences(db)
         current.update(discord_notifications)
         db.merge(AppSetting(key="discord_notifications", value={"value": current}))
+    for channel, changes in (notification_preferences or {}).items():
+        save_notification_overrides(db, channel, changes)
     for key, value in values.items():
         db.merge(AppSetting(key=key, value={"value": value}))
     db.commit()

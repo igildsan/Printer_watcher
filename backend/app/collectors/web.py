@@ -19,8 +19,9 @@ class Collected:
     supplies: list[dict] = field(default_factory=list)
     alerts: list[dict] = field(default_factory=list)
     observed_sections: list[str] = field(default_factory=list)
-    # Kept last to preserve the positional constructor used by older adapters.
+    # Optional fields follow the positional arguments used by older adapters.
     activity: str | None = None
+    panel_user: str | None = None
 
 
 def _selector_text(document: str | bytes) -> str:
@@ -323,6 +324,34 @@ async def collect_bizhub_758(
             await client.aclose()
 
 
+_RICOH_LOGIN_LABEL = r"(?:Logget\s+på|Logged\s+in(?:\s+as)?)\s*:"
+_RICOH_LOGIN_NOTICE = re.compile(
+    rf"{_RICOH_LOGIN_LABEL}\s*\[([^\[\]\r\n]{{1,255}})\]", re.I
+)
+
+
+def _ricoh_panel_user(page: Selector) -> tuple[bool, str | None]:
+    summary = page.css("#machine")
+    if not summary or not summary[0].css('dt a[href*="getStatus.cgi#linkSystem"]'):
+        return False, None
+
+    users = set()
+    for section in summary[0].css("dl"):
+        if not section.css('dt a[href*="getStatus.cgi#linkStateMsg"]'):
+            continue
+        for item in section.css("dd"):
+            message = item.get_all_text(separator=" ", strip=True)
+            if not re.match(_RICOH_LOGIN_LABEL, message, re.I):
+                continue
+            match = _RICOH_LOGIN_NOTICE.fullmatch(message)
+            if not match or not match[1].strip():
+                return False, None
+            users.add(match[1].strip())
+    if len(users) > 1:
+        return False, None
+    return True, next(iter(users), None)
+
+
 async def collect_ricoh_im_c4510(
     address: str, client: httpx.AsyncClient | None = None
 ) -> Collected:
@@ -333,7 +362,10 @@ async def collect_ricoh_im_c4510(
     try:
         path = "/web/guest/da/websys/webArch/topPage.cgi"
         response = await _get(client, address, path)
-        text = unescape(_selector_text(response.content))
+        response.raise_for_status()
+        page = Selector(response.content)
+        user_observed, panel_user = _ricoh_panel_user(page)
+        text = _RICOH_LOGIN_NOTICE.sub("", unescape(_selector_text(response.content)))
         components = {}
         component_labels = (
             "System",
@@ -365,6 +397,9 @@ async def collect_ricoh_im_c4510(
         )
         alerts = _alerts_from_text(text)
         # Ricoh guest summary does not include numeric toner levels; SNMP supplements supplies when available.
+        sections = ["identity", "status", "activity", "alerts"]
+        if user_observed:
+            sections.append("panel_user")
         return Collected(
             "ricoh_im_c4510_web",
             model="Ricoh IM C4510",
@@ -372,7 +407,8 @@ async def collect_ricoh_im_c4510(
             activity=_classify_activity(text),
             components=components or {"printer": status},
             alerts=alerts,
-            observed_sections=["identity", "status", "activity", "alerts"],
+            observed_sections=sections,
+            panel_user=panel_user,
         )
     finally:
         if own_client:
