@@ -45,7 +45,7 @@ export function CriticalAlertToasts({ ref, announcerContainer, children }: {
   const [preview, setPreview] = useState<ToastAlert | null>(null);
   const [paused, setPaused] = useState(false);
   const [soundBlocked, setSoundBlocked] = useState(false);
-  const { history, record, dismissWarning } = useNotificationHistory();
+  const { history, record, dismissWarning, markRead } = useNotificationHistory();
   const { data } = useQuery({
     queryKey: ['critical-alerts'],
     queryFn: api.listCriticalAlerts,
@@ -140,7 +140,7 @@ export function CriticalAlertToasts({ ref, announcerContainer, children }: {
           </Button>
         )}
         {children}
-        <NotificationHistory history={history} onDismiss={dismissWarning} />
+        <NotificationHistory history={history} onDismiss={dismissWarning} onRead={markRead} />
       </div>
       {visible.map(alert => (
         <Toast.Root

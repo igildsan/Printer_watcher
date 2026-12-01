@@ -76,6 +76,24 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 a { color: inherit; }
 .settings-button { color: #667589; }
 .settings-button:hover { background: #eef2f6; color: var(--ink); }
+.notification-button { position: relative; }
+.notification-badge {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: center;
+  min-width: 14px;
+  height: 14px;
+  padding-inline: 3px;
+  border-radius: 999px;
+  background: var(--red);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+}
 .notification-history {
   z-index: 40;
   width: min(360px, calc(100vw - 16px));

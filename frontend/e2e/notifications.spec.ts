@@ -59,6 +59,72 @@ test('opens the notifications dropdown with keyboard and pointer at mobile width
   await expect(page.getByRole('dialog', { name: 'Monitor settings' })).toBeVisible();
 });
 
+test('counts unread warnings and clears the badge when the list is opened', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const poll = await mockFeed(page, []);
+  const bell = page.getByRole('button', { name: 'Notifications' });
+  const badge = bell.locator('.notification-badge');
+  const dropdown = page.getByRole('dialog', { name: 'Notifications' });
+  const first = warning('first');
+  const second = warning('second');
+  const third = warning('third');
+
+  await expect(badge).toBeHidden();
+  await poll([first]);
+  await expect(badge).toHaveText('1');
+  await expect(bell).toHaveAccessibleDescription('1 unread warning');
+  await poll([first, second]);
+  await expect(badge).toHaveText('2');
+  await expect(bell).toHaveAccessibleDescription('2 unread warnings');
+
+  const bellBox = (await bell.boundingBox())!;
+  const badgeBox = (await badge.boundingBox())!;
+  expect(badgeBox.x).toBeGreaterThan(bellBox.x + bellBox.width / 2);
+  expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(bellBox.x + bellBox.width);
+  expect(badgeBox.y).toBeGreaterThanOrEqual(bellBox.y);
+  expect(badgeBox.y + badgeBox.height).toBeLessThan(bellBox.y + bellBox.height);
+
+  await bell.press('Enter');
+  await expect(badge).toBeHidden();
+  await expect(dropdown.getByRole('listitem')).toHaveCount(2);
+  await poll([first, second, third]);
+  await expect(dropdown.getByText(third.message)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dropdown).toBeHidden();
+  await expect(badge).toBeHidden();
+
+  await poll([warning('fourth')]);
+  await expect(badge).toHaveText('1');
+  await bell.click();
+  await expect(badge).toBeHidden();
+  await expect(dropdown.getByRole('listitem')).toHaveCount(4);
+});
+
+test('persists unread warnings across reloads and clears them across tabs', async ({ page, context }) => {
+  const poll = await mockFeed(page, []);
+  const alert = warning('shared');
+  const bell = page.getByRole('button', { name: 'Notifications' });
+  const badge = bell.locator('.notification-badge');
+  const otherTab = await context.newPage();
+  await mockFeed(otherTab, [alert]);
+  const otherBell = otherTab.getByRole('button', { name: 'Notifications' });
+  const otherBadge = otherBell.locator('.notification-badge');
+
+  await poll([alert]);
+  await expect(badge).toHaveText('1');
+  await expect(otherBadge).toHaveText('1');
+  await page.reload();
+  await expect(badge).toHaveText('1');
+  await otherBell.click();
+  await expect(otherBadge).toBeHidden();
+  await expect(badge).toBeHidden();
+  await page.reload();
+  await expect(bell).toBeVisible();
+  await expect(badge).toBeHidden();
+  await bell.click();
+  await expect(page.getByRole('dialog', { name: 'Notifications' }).getByText(alert.message)).toBeVisible();
+});
+
 test('remembers displayed warnings after dismissal, recovery, and reload', async ({ page }) => {
   const baseline = warning('baseline');
   const poll = await mockFeed(page, [baseline]);
@@ -129,7 +195,9 @@ test('keeps the latest 10 warnings', async ({ page }) => {
     await toast.getByRole('button').click();
   }
   await expect(dismiss).toHaveCount(1);
-  await page.getByRole('button', { name: 'Notifications' }).click();
+  const bell = page.getByRole('button', { name: 'Notifications' });
+  await expect(bell.locator('.notification-badge')).toHaveText('10');
+  await bell.click();
   const dropdown = page.getByRole('dialog', { name: 'Notifications' });
   const history = dropdown.getByRole('listitem');
   await expect(history).toHaveCount(10);
@@ -150,7 +218,9 @@ test('shows only the latest 10 warnings from previously saved history', async ({
     localStorage.setItem('printer-watcher:notification-history:v1', JSON.stringify(entries));
   });
   await mockFeed(page, []);
-  await page.getByRole('button', { name: 'Notifications' }).click();
+  const bell = page.getByRole('button', { name: 'Notifications' });
+  await expect(bell.locator('.notification-badge')).toBeHidden();
+  await bell.click();
   const history = page.getByRole('dialog', { name: 'Notifications' }).getByRole('listitem');
   await expect(history).toHaveCount(10);
   await expect(history.first()).toContainText('Saved warning 20');

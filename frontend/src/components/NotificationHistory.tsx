@@ -8,7 +8,7 @@ const historyLimit = 10;
 const timeFormat = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
 
 type Warning = { key: string; title: string; printer: string; message: string };
-type HistoryEntry = Warning & { shownAt: number };
+type HistoryEntry = Warning & { shownAt: number; unread?: boolean };
 
 function isHistoryEntry(value: unknown): value is HistoryEntry {
   return typeof value === 'object' && value !== null
@@ -28,24 +28,28 @@ function recentUnique(entries: HistoryEntry[]) {
   return [...unique.values()].sort((a, b) => b.shownAt - a.shownAt).slice(0, historyLimit);
 }
 
-function readHistory(): HistoryEntry[] {
+function readHistory(): HistoryEntry[] | null {
   try {
     const saved: unknown = JSON.parse(window.localStorage.getItem(storageKey) ?? '[]');
     return Array.isArray(saved) ? recentUnique(saved.filter(isHistoryEntry)) : [];
   } catch {
-    return [];
+    return null;
   }
 }
 
 export function useNotificationHistory() {
-  const [history, setHistory] = useState(readHistory);
+  const [history, setHistory] = useState(() => readHistory() ?? []);
   const current = useRef(history);
+  const hasUnsavedHistory = useRef(false);
 
   useEffect(() => {
     function sync(event: StorageEvent) {
       if (event.key !== storageKey && event.key !== null) return;
-      current.current = readHistory();
-      setHistory(current.current);
+      if (hasUnsavedHistory.current) return;
+      const saved = readHistory();
+      if (saved === null) return;
+      current.current = saved;
+      setHistory(saved);
     }
     window.addEventListener('storage', sync);
     return () => window.removeEventListener('storage', sync);
@@ -57,40 +61,69 @@ export function useNotificationHistory() {
     if (!persist) return;
     try {
       window.localStorage.setItem(storageKey, JSON.stringify(next));
+      hasUnsavedHistory.current = false;
     } catch {
       // The current page can still display warnings when storage is unavailable.
+      hasUnsavedHistory.current = true;
     }
   }, []);
 
+  const latestHistory = useCallback(() => (
+    hasUnsavedHistory.current ? current.current : readHistory() ?? current.current
+  ), []);
+
   const record = useCallback((warnings: Warning[]) => {
-    const previous = recentUnique([...readHistory(), ...current.current]);
+    const previous = latestHistory();
     const known = new Set(previous.map(entry => entry.key));
     const shownAt = Date.now();
     const additions = warnings.filter(warning => !known.has(warning.key))
-      .map(warning => ({ ...warning, shownAt })).reverse();
+      .map(warning => ({ ...warning, shownAt, unread: true })).reverse();
     updateHistory(recentUnique([...additions, ...previous]), additions.length > 0);
-  }, [updateHistory]);
+  }, [latestHistory, updateHistory]);
 
   const dismissWarning = useCallback((key: string) => {
-    const previous = recentUnique([...readHistory(), ...current.current]);
-    updateHistory(previous.filter(entry => entry.key !== key), true);
-  }, [updateHistory]);
+    updateHistory(latestHistory().filter(entry => entry.key !== key), true);
+  }, [latestHistory, updateHistory]);
 
-  return { history, record, dismissWarning };
+  const markRead = useCallback(() => {
+    const previous = latestHistory();
+    const hasUnread = previous.some(entry => entry.unread === true);
+    const next = hasUnread ? previous.map(entry => (
+      entry.unread === true ? { ...entry, unread: false } : entry
+    )) : previous;
+    updateHistory(next, hasUnread);
+  }, [latestHistory, updateHistory]);
+
+  return { history, record, dismissWarning, markRead };
 }
 
-export function NotificationHistory({ history, onDismiss }: {
+export function NotificationHistory({ history, onDismiss, onRead }: {
   history: HistoryEntry[];
   onDismiss: (key: string) => void;
+  onRead: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const content = useRef<HTMLDivElement>(null);
+  const unreadCount = history.filter(entry => entry.unread === true).length;
+  const showBadge = !open && unreadCount > 0;
+
+  useEffect(() => {
+    if (open && unreadCount > 0) onRead();
+  }, [open, unreadCount, onRead]);
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger asChild>
-        <Button variant="ghost" size="icon" className="settings-button" aria-label="Notifications" title="Notifications">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="settings-button notification-button"
+          aria-label="Notifications"
+          aria-description={showBadge ? `${unreadCount} unread ${unreadCount === 1 ? 'warning' : 'warnings'}` : undefined}
+          title="Notifications"
+        >
           <Bell size={18} aria-hidden="true" />
+          {showBadge && <span className="notification-badge" aria-hidden="true">{unreadCount}</span>}
         </Button>
       </Popover.Trigger>
       <Popover.Portal>
